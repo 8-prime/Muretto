@@ -9,7 +9,7 @@ use std::{
 
 use gpui_kit::{Context, SharedString};
 use muretto_core::{
-    Car, Install, Library, SessionConfig, Skin, Track, TrackLayout, launch,
+    Car, Install, Library, SessionConfig, Skin, Track, TrackLayout, input, launch,
     packages::csp,
     session::{Assists, SessionMode},
     settings::{self, Config},
@@ -38,12 +38,16 @@ pub struct Game {
     pub config: Config,
     /// Why the last change to them could not be written.
     pub config_error: Option<SharedString>,
+    /// The wheels and pedals plugged in.
+    pub input: Arc<dyn input::Source>,
     session: SessionConfig,
+    /// The game was asked to start and has not got going yet.
+    starting: bool,
 }
 
 impl Game {
     /// `None` when the install has no car or track that can be driven.
-    pub fn new(install: Install, library: Library) -> Option<Self> {
+    pub fn new(install: Install, library: Library, input: Arc<dyn input::Source>) -> Option<Self> {
         let mut session = SessionConfig::first_run(&library)?;
         let config = Config::load(&install);
         // Assists set in the game's files last time carry over.
@@ -59,7 +63,9 @@ impl Game {
             install,
             library: Arc::new(library),
             launch: Launch::Idle,
+            input,
             session,
+            starting: false,
         })
     }
 
@@ -170,32 +176,60 @@ impl Game {
         });
     }
 
+    /// Reads the settings files again: the game saves some of them itself,
+    /// and a start may renumber the wheel's bindings.
+    pub fn reload_config(&mut self, cx: &mut Context<Self>) {
+        self.config.reload();
+        cx.notify();
+    }
+
     /// Writes the session and starts the simulator.
     pub fn drive(&mut self, cx: &mut Context<Self>) {
-        let started = SystemTime::now();
-        self.launch = match launch::start(&self.install, &self.library, &self.session) {
-            Ok(child) => {
-                watch(child, started, self.install.clone(), cx, |this, ended| {
-                    this.launch = ended;
-                });
-                Launch::Started
-            }
-            Err(error) => Launch::Failed(error.to_string().into()),
-        };
+        if std::mem::replace(&mut self.starting, true) {
+            return;
+        }
+        self.launch = Launch::Started;
+        let (library, session) = (self.library.clone(), self.session.clone());
+        let input = self.input.clone();
+        run(
+            self.install.clone(),
+            cx,
+            move |install| launch::start(install, &library, &session, &*input),
+            |this, launch, cx| {
+                this.starting = false;
+                this.launch = launch;
+                this.reload_config(cx);
+            },
+        );
         cx.notify();
     }
 }
 
-/// Follows a game started at `started` until it closes, then hands `ended`
-/// how it went: idle again, or why it failed.
-pub fn watch<T: 'static>(
-    mut child: Child,
-    started: SystemTime,
+/// Starts the game with `start`, away from the window because finding the
+/// player's wheel takes a moment, and follows it until it closes. `told`
+/// hears that it started, then how it went: idle again, or why it failed.
+/// A game that does not start at all is only a failure.
+pub fn run<T: 'static>(
     install: Install,
     cx: &mut Context<T>,
-    ended: impl FnOnce(&mut T, Launch) + 'static,
+    start: impl FnOnce(&Install) -> muretto_core::Result<Child> + Send + 'static,
+    told: impl Fn(&mut T, Launch, &mut Context<T>) + 'static,
 ) {
     cx.spawn(async move |this, cx| {
+        let started = SystemTime::now();
+        let spawned = cx.background_executor().spawn({
+            let install = install.clone();
+            async move { start(&install) }
+        });
+        let mut child = match spawned.await {
+            Ok(child) => child,
+            Err(error) => {
+                let failed = Launch::Failed(error.to_string().into());
+                let _ = this.update(cx, |this, cx| told(this, failed, cx));
+                return;
+            }
+        };
+        let _ = this.update(cx, |this, cx| told(this, Launch::Started, cx));
         // Looking once a second holds no thread for however long the game runs.
         let status = loop {
             match child.try_wait() {
@@ -208,10 +242,7 @@ pub fn watch<T: 'static>(
             Some(Err(error)) => Launch::Failed(error.to_string().into()),
             _ => Launch::Idle,
         };
-        let _ = this.update(cx, |this, cx| {
-            ended(this, launch);
-            cx.notify();
-        });
+        let _ = this.update(cx, |this, cx| told(this, launch, cx));
     })
     .detach();
 }

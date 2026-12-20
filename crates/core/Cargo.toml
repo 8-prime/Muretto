@@ -27,6 +27,15 @@ base64 = "0.22"
 # Server hosts: the agent's API.
 muretto-host-protocol = { path = "../host-protocol" }
 serde = "1"
+# What the game sees of wheels and pedals.
+muretto-input-probe = { path = "../input-probe" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks the desktop not to lock the screen mid-race. gpui brings it in anyway.
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Power", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # The host client is tested against the real agent.

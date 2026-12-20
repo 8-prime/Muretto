@@ -86,7 +86,7 @@ impl Axis {
         }
     }
 
-    fn section(self) -> &'static str {
+    pub(super) fn section(self) -> &'static str {
         match self {
             Axis::Steering => "STEER",
             Axis::Throttle => "THROTTLE",
@@ -170,9 +170,10 @@ fn axis_name(index: u32) -> String {
 }
 
 /// Something the driver can do with a button.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Action {
     pub label: &'static str,
-    section: &'static str,
+    pub(super) section: &'static str,
     /// Keys under `[KEYBOARD]` and `[X360]` that older files use instead of
     /// the action's own section.
     keyboard_key: Option<&'static str>,

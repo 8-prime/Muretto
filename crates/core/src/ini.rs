@@ -65,6 +65,13 @@ impl Ini {
         self
     }
 
+    /// Empties a section, which keeps its place in the file.
+    pub fn clear(&mut self, section: &str) {
+        if let Some((_, entries)) = self.sections.iter_mut().find(|(n, _)| n == section) {
+            entries.clear();
+        }
+    }
+
     pub fn section_names(&self) -> impl Iterator<Item = &str> {
         self.sections.iter().map(|(n, _)| n.as_str())
     }

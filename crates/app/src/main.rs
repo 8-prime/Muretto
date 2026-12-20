@@ -22,4 +22,5 @@ fn main() {
         .expect("the main window opens");
         cx.activate(true);
     });
+    muretto_core::awake::outlast_games();
 }

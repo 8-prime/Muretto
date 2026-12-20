@@ -12,6 +12,7 @@ use muretto_core::{
     Install, Library,
     group::{self, Groups, WebSocketRelay},
     host::Hosts,
+    input,
     online::{self, saved::Saved},
     packages::csp,
     prefs::Prefs,
@@ -29,6 +30,7 @@ use crate::{
         online::{OnlineScreen, Tab},
         picker::{Picker, PickerEvent, PickerItem},
         settings::{SettingsEvent, SettingsScreen},
+        wheel::{WheelDialog, WheelEvent},
     },
     theme::{PAGE, color, font},
     ui::{button, display, label, launch_button, muted, slant, tracked},
@@ -106,6 +108,8 @@ pub struct Sources {
     pub prefs: Option<PathBuf>,
     /// The server hosts the player added; kept nowhere when `None`.
     pub hosts: Option<PathBuf>,
+    /// The wheels and pedals plugged in.
+    pub input: Arc<dyn input::Source>,
 }
 
 impl Sources {
@@ -118,6 +122,7 @@ impl Sources {
             group_relay: None,
             prefs: Prefs::default_path(),
             hosts: Hosts::default_path(),
+            input: Arc::new(input::DirectInput),
         }
     }
 }
@@ -159,6 +164,7 @@ pub struct Shell {
     tabs: [usize; SECTIONS.len()],
     picker: Option<(Entity<Picker>, Subscription)>,
     getting: Option<(Entity<GetDialog>, Subscription)>,
+    binding: Option<(Entity<WheelDialog>, Subscription)>,
     /// The pointer went down on the title bar; moving it now moves the
     /// window.
     moving: bool,
@@ -239,12 +245,17 @@ impl Shell {
         }
     }
 
-    /// Whether a car or track list is open over the window.
     /// The dialog taking a mod's archive from the player, while it is open.
     pub fn getting(&self) -> Option<&Entity<GetDialog>> {
         self.getting.as_ref().map(|(dialog, _)| dialog)
     }
 
+    /// Whether the dialog that binds a wheel is open.
+    pub fn is_binding(&self) -> bool {
+        self.binding.is_some()
+    }
+
+    /// Whether a car or track list is open over the window.
     pub fn is_choosing(&self) -> bool {
         self.picker.is_some()
     }
@@ -261,6 +272,7 @@ impl Shell {
             tabs: [0; SECTIONS.len()],
             picker: None,
             getting: None,
+            binding: None,
             moving: false,
             hosting: false,
             _subscriptions: Vec::new(),
@@ -275,7 +287,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(game) = Game::new(install, library) else {
+        let Some(game) = Game::new(install, library, sources.input) else {
             self.stage = Stage::Unavailable(
                 "The game folder has no car and track that can be driven.".into(),
             );
@@ -319,6 +331,17 @@ impl Shell {
                             if !on && this.section == HOST {
                                 this.section = SETTINGS;
                             }
+                            cx.notify();
+                            return;
+                        }
+                        SettingsEvent::Bind(only) => {
+                            let dialog =
+                                cx.new(|cx| WheelDialog::new(game.clone(), only, window, cx));
+                            let closed = cx.subscribe(&dialog, |this, _, _: &WheelEvent, cx| {
+                                this.binding = None;
+                                cx.notify();
+                            });
+                            this.binding = Some((dialog, closed));
                             cx.notify();
                             return;
                         }
@@ -861,6 +884,7 @@ impl Render for Shell {
             .child(self.session_bar(cx))
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.getting.as_ref().map(|(dialog, _)| dialog.clone()))
+            .children(self.binding.as_ref().map(|(dialog, _)| dialog.clone()))
     }
 }
 

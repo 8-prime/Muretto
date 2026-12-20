@@ -7,3 +7,4 @@ pub mod host;
 pub mod online;
 pub mod picker;
 pub mod settings;
+pub mod wheel;

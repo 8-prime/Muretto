@@ -4,6 +4,7 @@
 //! settings folder when something in them changes.
 
 pub mod apps;
+pub mod binding;
 pub mod controls;
 
 use std::{

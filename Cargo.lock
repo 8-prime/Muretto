@@ -4421,6 +4421,7 @@ dependencies = [
  "muretto-group-protocol",
  "muretto-host-agent",
  "muretto-host-protocol",
+ "muretto-input-probe",
  "ring",
  "rustls",
  "serde",
@@ -4432,6 +4433,8 @@ dependencies = [
  "tungstenite",
  "ureq",
  "webpki-roots",
+ "windows 0.62.2",
+ "zbus 5.19.0",
  "zip",
 ]
 
@@ -4486,6 +4489,13 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "muretto-input-probe"
+version = "0.3.0"
+dependencies = [
+ "windows 0.62.2",
 ]
 
 [[package]]

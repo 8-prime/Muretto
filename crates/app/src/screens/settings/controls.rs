@@ -2,8 +2,8 @@
 //! axes and buttons are bound, force feedback and steering, and presets.
 
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, FontWeight, IntoElement, PathPromptOptions, Render,
-    SharedString, Subscription, TestSupportExt as _, Window,
+    AnyElement, Context, Div, Entity, EventEmitter, FontWeight, IntoElement, PathPromptOptions,
+    Render, SharedString, Subscription, TestSupportExt as _, Window,
     component::input::{Input, InputState},
     div,
     prelude::*,
@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use muretto_core::settings::{
     self, FF_POST,
+    binding::{self, Control},
     controls::{self, ACTIONS, Axis, InputMethod, Preset},
 };
 
@@ -24,6 +25,12 @@ use crate::{
     ui::{ChoiceField, button, display, label, mono, muted, panel},
 };
 
+/// The player wants to bind this, or with `None` the whole wheel.
+pub struct Bind(pub Option<Control>);
+
+const KEYS_ELSEWHERE: &str =
+    "Muretto binds wheels. Keys and gamepad buttons are still chosen in the game's own launcher.";
+
 pub struct ControlsPage {
     game: Entity<Game>,
     force_feedback: Form,
@@ -36,6 +43,8 @@ pub struct ControlsPage {
     naming: Option<Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<Bind> for ControlsPage {}
 
 impl ControlsPage {
     pub fn new(game: Entity<Game>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -82,6 +91,8 @@ impl ControlsPage {
             "Buttons",
             "Invert",
             "LUT",
+            "Calibrate",
+            "Set up wheel",
         ]
         .into_iter()
         .map(SharedString::from)
@@ -214,46 +225,48 @@ impl ControlsPage {
                     .flex_col()
                     .gap(px(6.))
                     .child(display("Controls", 27.))
-                    .child(if devices.is_empty() || method != InputMethod::Wheel {
-                        muted("Bindings are made in the game's Controls screen; set everything else here.")
+                    .child(if method != InputMethod::Wheel {
+                        muted(KEYS_ELSEWHERE)
+                    } else if devices.is_empty() {
+                        muted("No wheel has been set up yet.")
                     } else {
-                        div().flex().flex_wrap().gap(px(16.)).children(devices.into_iter().map(
-                            |(_, name)| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(16.))
+                            .children(devices.into_iter().map(|(_, name)| {
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(color::TEXT_DIM)))
+                                    .child(
+                                        div().size(px(7.)).rounded_full().bg(rgb(color::TEXT_DIM)),
+                                    )
                                     .child(muted(name))
-                            },
-                        ))
+                            }))
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .pt(px(8.))
-                            .children(InputMethod::ALL.into_iter().map(|choice| {
-                                let id = SharedString::from(format!(
-                                    "input-{}",
-                                    choice.label().to_lowercase()
-                                ));
-                                let chosen = choice == method;
-                                let tab = button(id, choice.label()).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.change(cx, move |config, _| {
-                                            config.set(
-                                                settings::CONTROLS,
-                                                "HEADER",
-                                                "INPUT_METHOD",
-                                                choice.value(),
-                                            )
-                                        });
-                                    },
-                                ));
-                                if chosen { tab.light() } else { tab }
-                            })),
-                    ),
+                    .child(div().flex().gap(px(6.)).pt(px(8.)).children(
+                        InputMethod::ALL.into_iter().map(|choice| {
+                            let id = SharedString::from(format!(
+                                "input-{}",
+                                choice.label().to_lowercase()
+                            ));
+                            let chosen = choice == method;
+                            let tab = button(id, choice.label()).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.change(cx, move |config, _| {
+                                        config.set(
+                                            settings::CONTROLS,
+                                            "HEADER",
+                                            "INPUT_METHOD",
+                                            choice.value(),
+                                        )
+                                    });
+                                },
+                            ));
+                            if chosen { tab.light() } else { tab }
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -266,7 +279,11 @@ impl ControlsPage {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().w(px(240.)).child(self.preset.element_or("Load a preset…")))
+                            .child(
+                                div()
+                                    .w(px(240.))
+                                    .child(self.preset.element_or("Load a preset…")),
+                            )
                             .child(preset_actions),
                     ),
             )
@@ -326,8 +343,16 @@ impl ControlsPage {
                         .when(!bound, |row| row.opacity(0.5)),
                     ),
                 )
+                .child(button(("axis-bind", index), "Bind").on_click(
+                    cx.listener(move |_, _, _, cx| cx.emit(Bind(Some(Control::Axis(axis))))),
+                ))
         });
         panel("Axes")
+            .action(
+                button("wheel-setup", "Set up wheel…")
+                    .light()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Bind(None)))),
+            )
             .child(
                 div()
                     .flex()
@@ -337,10 +362,96 @@ impl ControlsPage {
                     .px(px(16.))
                     .child(div().w(px(110.)).flex_none().child(label("Axis")))
                     .child(div().flex_1().child(label("Bound to")))
-                    .child(div().w(px(140.)).flex_none()),
+                    .child(div().w(px(196.)).flex_none()),
             )
             .children(rows)
             .into_any_element()
+    }
+
+    /// Every action with the wheel button it is on, two to a row. Clicking
+    /// the button binds another.
+    fn wheel_buttons_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ini = self.game.read(cx).config.file(settings::CONTROLS).clone();
+        let mut cells: Vec<AnyElement> = ACTIONS
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let bound = controls::binding(&ini, action, InputMethod::Wheel);
+                let sharing = binding::sharing(&ini, action);
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().text_size(px(13.)).truncate().child(action.label))
+                            .when(!sharing.is_empty(), |name| {
+                                name.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(color::WARN))
+                                        .truncate()
+                                        .child(format!("Also {}", sharing.join(", "))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("button-bind", index))
+                            .flex_none()
+                            .max_w(px(190.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .border_1()
+                            .border_color(rgb(if bound.is_some() {
+                                color::BORDER_STRONG
+                            } else {
+                                color::BORDER
+                            }))
+                            .rounded(RADIUS)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(color::RAISED)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Bind(Some(Control::Button(action))))
+                            }))
+                            .child(match bound {
+                                Some(bound) => mono(bound, 12.).truncate(),
+                                None => mono("Bind", 12.).text_color(rgb(color::TEXT_DIM)),
+                            })
+                            .test_support(),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        if cells.len() % 2 == 1 {
+            cells.push(div().flex_1().into_any_element());
+        }
+        let mut cells = cells.into_iter();
+        let mut grid = div().flex().flex_col();
+        let mut first = true;
+        while let Some(left) = cells.next() {
+            grid = grid.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(28.))
+                    .px(px(16.))
+                    .min_h(px(40.))
+                    .py(px(4.))
+                    .when(!std::mem::take(&mut first), |line| {
+                        line.border_t_1().border_color(rgb(color::BORDER))
+                    })
+                    .child(left)
+                    .children(cells.next()),
+            );
+        }
+        panel("Buttons").child(grid).into_any_element()
     }
 
     fn buttons_panel(&self, method: InputMethod, cx: &mut Context<Self>) -> AnyElement {
@@ -414,9 +525,7 @@ impl ControlsPage {
                         .py(px(10.))
                         .border_t_1()
                         .border_color(rgb(color::BORDER))
-                        .child(muted(format!(
-                            "{unbound} more actions are not bound. Bind buttons in the game's own Controls screen."
-                        ))),
+                        .child(muted(format!("{unbound} more actions are not bound."))),
                 )
             })
             .into_any_element()
@@ -480,7 +589,7 @@ impl Render for ControlsPage {
         let method = InputMethod::of(self.game.read(cx).config.file(settings::CONTROLS));
         let (left, right): (Vec<AnyElement>, Vec<AnyElement>) = match method {
             InputMethod::Wheel => (
-                vec![self.axes_panel(cx), self.buttons_panel(method, cx)],
+                vec![self.axes_panel(cx), self.wheel_buttons_panel(cx)],
                 vec![
                     self.force_feedback_panel(cx),
                     panel("Steering")

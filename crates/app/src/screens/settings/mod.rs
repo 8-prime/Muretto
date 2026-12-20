@@ -22,6 +22,7 @@ use gpui_kit::{
 use muretto_core::{
     packages::{csp, recipes::Recipe},
     prefs::Prefs,
+    settings::binding::Control,
 };
 
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
     theme::{GAP, PAGE, RADIUS, color},
     ui::{button, display, muted, tracked},
 };
-use controls::ControlsPage;
+use controls::{Bind, ControlsPage};
 use page::ConfigPage;
 use pages::{APPS_PAGE, ASSISTS_PAGE, AUDIO_PAGE, SYSTEM_PAGE, VIDEO_PAGE};
 use patch::PatchPage;
@@ -85,6 +86,8 @@ pub enum SettingsEvent {
     Get(&'static Recipe),
     /// Server hosting was turned on or off: the Host section comes or goes.
     Hosting(bool),
+    /// Bind one control by using it, or with `None` set up the whole wheel.
+    Bind(Option<Control>),
 }
 
 pub struct SettingsScreen {
@@ -137,6 +140,9 @@ impl SettingsScreen {
         })
         .detach();
         let _subscriptions = vec![
+            cx.subscribe(&controls, |_, _, &Bind(control), cx| {
+                cx.emit(SettingsEvent::Bind(control));
+            }),
             cx.subscribe(&search, |this, search, event, cx| {
                 if let InputEvent::Change = event {
                     this.query = search.read(cx).value().trim().to_owned();

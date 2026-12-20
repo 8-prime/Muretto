@@ -36,6 +36,7 @@ The interface follows `docs/design/AC Launcher — UI Design.pdf`.
 | --- | --- |
 | `crates/core` | Everything about the game that is not interface: finding the install, reading cars, tracks and weather, writing `race.ini`, starting the simulator, and installing packages such as Custom Shaders Patch. No UI dependencies; compiles in seconds. |
 | `crates/dbghelp-shim` | The Proton fix for Custom Shaders Patch: a `dbghelp.dll` that adds the `acs.pdb` symbols Wine's dbghelp leaves out. Built for Windows and checked in at `crates/core/assets/dbghelp.dll`; after changing it, run `cargo make shim` (needs the `x86_64-pc-windows-gnu` target and mingw-w64). |
+| `crates/input-probe` | Reads wheels and pedals the way the game does, through DirectInput. On Linux Muretto runs it in the game's Proton prefix, because only there do devices and axes have the numbers the game uses. Built for Windows and checked in at `crates/core/assets/input-probe.exe`; after changing it, run `cargo make probe` (needs the same tools as the shim). |
 | `crates/group-protocol` | What Muretto and the group server say to each other, and how the server keeps its rooms. |
 | `crates/group-server` | The server friends' groups meet on (see [Groups](#groups)). Not part of the app build. |
 | `crates/host-protocol` | What Muretto and the host agent say to each other: server presets and the content a server needs. |
@@ -50,7 +51,7 @@ Common tasks run through [cargo-make](https://github.com/sagiegurari/cargo-make)
 ```sh
 cargo make run      # the app
 cargo make test     # core logic and simulated-input UI tests
-cargo make check    # formatting, clippy, tests and the shim check: run before committing
+cargo make check    # formatting, clippy, tests and the shim and probe checks: run before committing
 cargo make scan     # print what was found on this machine
 ```
 
@@ -68,6 +69,21 @@ cargo make shot online.png section:2 wait=4000 input-state "type=drift" server:0
 
 `wait=<ms>` lets background work such as pings land; `type=<text>` types
 into whatever has focus.
+
+## Wheels
+
+Settings › Controls › *Set up wheel…* asks for one control after the other,
+finds what was turned or pressed, measures how far each pedal goes, and
+shows it all live before saving. Single axes and buttons are bound from the
+same page.
+
+Assetto Corsa knows a device only by its place in DirectInput's list, which
+changes with whatever else is plugged in. Before every start Muretto looks
+at that list and renumbers the bindings in `controls.ini` to match.
+
+While the game runs, Muretto asks the desktop not to dim or lock the
+screen. Closed in the meantime, it stays in the background without a window
+until the game ends, because the request ends with it.
 
 ## What Muretto writes into the game folder
 

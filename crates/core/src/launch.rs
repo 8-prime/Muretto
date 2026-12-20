@@ -8,10 +8,11 @@ use std::{
 };
 
 use crate::{
-    Error, Install, Library, Result, SessionConfig,
+    Error, Install, Library, Result, SessionConfig, awake, input,
     install::{Runtime, STEAM_APP_ID},
     io_err,
     packages::csp,
+    settings::binding,
 };
 
 /// Writes `race.ini` and `assists.ini` for `config` into the game's settings
@@ -76,26 +77,11 @@ pub fn command(install: &Install) -> Result<Command> {
             executable.display()
         )));
     }
-    let app_id = STEAM_APP_ID.to_string();
     let mut command = match &install.runtime {
         Runtime::Native => Command::new(&executable),
-        Runtime::Proton {
-            steam_root,
-            compat_data,
-            proton,
-        } => {
-            let proton = proton.as_ref().ok_or_else(|| {
-                Error::Launch(
-                    "The game has no Proton prefix yet. Start Assetto Corsa once from Steam, close it, then try again."
-                        .to_owned(),
-                )
-            })?;
-            let mut command = Command::new(proton.join("proton"));
-            command
-                .arg("run")
-                .arg(&executable)
-                .env("STEAM_COMPAT_DATA_PATH", compat_data)
-                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+        Runtime::Proton { .. } => {
+            let mut command = proton(install, "run")?;
+            command.arg(&executable);
             if let Some(overrides) = dll_overrides(install, std::env::var("WINEDLLOVERRIDES").ok())
             {
                 command.env("WINEDLLOVERRIDES", overrides);
@@ -105,11 +91,35 @@ pub fn command(install: &Install) -> Result<Command> {
     };
     command
         .current_dir(&install.root)
-        .env("SteamAppId", &app_id)
-        .env("SteamGameId", &app_id)
+        .env("SteamAppId", STEAM_APP_ID.to_string())
+        .env("SteamGameId", STEAM_APP_ID.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    Ok(command)
+}
+
+/// The game's Proton with its prefix, about to do `verb` with the program
+/// named by the next argument.
+pub(crate) fn proton(install: &Install, verb: &str) -> Result<Command> {
+    let Runtime::Proton {
+        steam_root,
+        compat_data,
+        proton: Some(proton),
+    } = &install.runtime
+    else {
+        return Err(Error::Launch(
+            "The game has no Proton prefix yet. Start Assetto Corsa once from Steam, close it, then try again."
+                .to_owned(),
+        ));
+    };
+    let mut command = Command::new(proton.join("proton"));
+    command
+        .arg(verb)
+        .env("STEAM_COMPAT_DATA_PATH", compat_data)
+        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root)
+        .env("SteamAppId", STEAM_APP_ID.to_string())
+        .env("SteamGameId", STEAM_APP_ID.to_string());
     Ok(command)
 }
 
@@ -180,26 +190,45 @@ fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> 
     })
 }
 
-/// Writes `race.ini` from `join` and starts the game, which connects to the
-/// server instead of starting a session of its own.
-pub fn join(install: &Install, join: &crate::online::Join) -> Result<Child> {
+/// Writes the `race.ini` of an [`online::Join`](crate::online::Join) and
+/// starts the game, which connects to the server instead of starting a
+/// session of its own.
+pub fn join(
+    install: &Install,
+    race_ini: &crate::ini::Ini,
+    input: &dyn input::Source,
+) -> Result<Child> {
     require_steam(install)?;
     prepare(install)?;
     let cfg = install.cfg_dir();
-    write(&cfg.join("race.ini"), &join.race_ini().to_string())?;
-    command(install)?
-        .spawn()
-        .map_err(|e| Error::Launch(format!("Could not start the game: {e}")))
+    write(&cfg.join("race.ini"), &race_ini.to_string())?;
+    run(install, input)
 }
 
 /// Writes the session and starts the game.
-pub fn start(install: &Install, library: &Library, config: &SessionConfig) -> Result<Child> {
+pub fn start(
+    install: &Install,
+    library: &Library,
+    config: &SessionConfig,
+    input: &dyn input::Source,
+) -> Result<Child> {
     require_steam(install)?;
     write_session(install, library, config)?;
+    run(install, input)
+}
+
+/// Starts the game with what is written, and keeps the screen on while it
+/// runs. Takes a second or so when a wheel has to be found first.
+fn run(install: &Install, input: &dyn input::Source) -> Result<Child> {
     let mut command = command(install)?;
-    command
+    // Not knowing what is plugged in is no reason not to drive: the
+    // bindings are then left as they were.
+    let _ = binding::follow_devices(install, input);
+    let child = command
         .spawn()
-        .map_err(|e| Error::Launch(format!("Could not start the game: {e}")))
+        .map_err(|e| Error::Launch(format!("Could not start the game: {e}")))?;
+    awake::while_running(child.id());
+    Ok(child)
 }
 
 /// How a game started at `started` ended: an error when it crashed or
@@ -353,6 +382,75 @@ mod tests {
         assert_eq!(read("segoeui.ttf"), "regular");
         assert_eq!(read("verdana.ttf"), "the player's");
         assert_eq!(read("verdanai.ttf"), "italic");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two devices, in the order a test wants them found.
+    #[cfg(target_os = "linux")]
+    struct PluggedIn;
+
+    #[cfg(target_os = "linux")]
+    impl input::Source for PluggedIn {
+        fn watch(&self, _: &Install) -> Result<input::Monitor> {
+            let device = |index, name: &str| input::Device {
+                index,
+                product: String::new(),
+                instance: String::new(),
+                name: name.to_owned(),
+            };
+            let (sender, events) = std::sync::mpsc::channel();
+            sender
+                .send(input::Event::Devices(vec![
+                    device(0, "Pad"),
+                    device(1, "Wheel"),
+                ]))
+                .unwrap();
+            Ok(input::Monitor::new(events, sender))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bindings_fit_the_devices_by_the_time_the_game_starts() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("run");
+        let root = dir.join("steamapps/common/assettocorsa");
+        let proton = dir.join("proton-build");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&proton).unwrap();
+        std::fs::write(root.join("acs.exe"), "").unwrap();
+        let mut install = Install::at(root, Some(dir.join("steam")));
+        if let Runtime::Proton { proton: slot, .. } = &mut install.runtime {
+            *slot = Some(proton.clone());
+        }
+        let controls = install.cfg_dir().join("controls.ini");
+        std::fs::create_dir_all(install.cfg_dir()).unwrap();
+        // Stands in for the game: keeps the controls it was started with.
+        let seen = dir.join("seen.ini");
+        let script = format!(
+            "#!/bin/sh\ncp '{}' '{}'\n",
+            controls.display(),
+            seen.display()
+        );
+        std::fs::write(proton.join("proton"), script).unwrap();
+        std::fs::set_permissions(
+            proton.join("proton"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let play = |method: &str| {
+            let bound = format!(
+                "[HEADER]\nINPUT_METHOD={method}\n[CONTROLLERS]\nCON0=Wheel\n[STEER]\nJOY=0\n"
+            );
+            std::fs::write(&controls, bound).unwrap();
+            run(&install, &PluggedIn).unwrap().wait().unwrap();
+            crate::ini::Ini::parse(&std::fs::read_to_string(&seen).unwrap())
+        };
+        assert_eq!(play("WHEEL").get("STEER", "JOY"), Some("1"));
+        // Who drives with something else is left alone.
+        assert_eq!(play("X360").get("STEER", "JOY"), Some("0"));
+        awake::outlast_games();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

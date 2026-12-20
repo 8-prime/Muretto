@@ -1,11 +1,13 @@
 //! Everything Muretto knows about Assetto Corsa that is not user interface:
 //! where the game lives, what content is installed, and how to start a session.
 
+pub mod awake;
 pub mod content;
 pub mod country;
 pub mod group;
 pub mod host;
 pub mod ini;
+pub mod input;
 pub mod install;
 pub mod launch;
 pub mod lenient;

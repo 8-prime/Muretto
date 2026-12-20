@@ -9,6 +9,8 @@ skip_core_tasks = true
 SHIM_TARGET = "x86_64-pc-windows-gnu"
 SHIM_BUILT = "${CARGO_MAKE_WORKING_DIRECTORY}/target/x86_64-pc-windows-gnu/release/dbghelp.dll"
 SHIM_EMBEDDED = "${CARGO_MAKE_WORKING_DIRECTORY}/crates/core/assets/dbghelp.dll"
+PROBE_BUILT = "${CARGO_MAKE_WORKING_DIRECTORY}/target/x86_64-pc-windows-gnu/release/input-probe.exe"
+PROBE_EMBEDDED = "${CARGO_MAKE_WORKING_DIRECTORY}/crates/core/assets/input-probe.exe"
 
 [tasks.default]
 alias = "check"
@@ -77,13 +79,13 @@ command = "cargo"
 args = ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
 
 [tasks.lint-shim]
-description = "Run clippy over the dbghelp shim as Windows code."
+description = "Run clippy over the dbghelp shim and the input probe as Windows code."
 command = "cargo"
-args = ["clippy", "-p", "muretto-dbghelp-shim", "--target", "${SHIM_TARGET}", "--", "-D", "warnings"]
+args = ["clippy", "-p", "muretto-dbghelp-shim", "-p", "muretto-input-probe", "--target", "${SHIM_TARGET}", "--", "-D", "warnings"]
 
 [tasks.check]
 description = "Formatting, lints and tests: what should pass before a commit."
-dependencies = ["fmt-check", "lint", "lint-shim", "test", "shim-check"]
+dependencies = ["fmt-check", "lint", "lint-shim", "test", "shim-check", "probe-check"]
 
 # --- dbghelp shim (the Proton fix for Custom Shaders Patch) ---
 # Needs `rustup target add x86_64-pc-windows-gnu` and mingw-w64. The built DLL
@@ -108,6 +110,32 @@ dependencies = ["shim-build"]
 script = '''
 if ! cmp -s "${SHIM_BUILT}" "${SHIM_EMBEDDED}"; then
   echo "crates/core/assets/dbghelp.dll is out of date: run cargo make shim" >&2
+  exit 1
+fi
+'''
+
+# --- Input probe (reads wheels through DirectInput in the game's prefix) ---
+# Checked in built, like the shim, and needs the same tools to rebuild.
+
+[tasks.probe-build]
+private = true
+command = "cargo"
+args = ["build", "-p", "muretto-input-probe", "--release", "--target", "${SHIM_TARGET}"]
+
+[tasks.probe]
+description = "Build the input probe and copy it to where muretto-core embeds it. Run after any change to crates/input-probe, cargo fmt included."
+dependencies = ["probe-build"]
+script = '''
+cp "${PROBE_BUILT}" "${PROBE_EMBEDDED}"
+echo "updated crates/core/assets/input-probe.exe"
+'''
+
+[tasks.probe-check]
+description = "Fail if the checked-in input-probe.exe is not what its source builds."
+dependencies = ["probe-build"]
+script = '''
+if ! cmp -s "${PROBE_BUILT}" "${PROBE_EMBEDDED}"; then
+  echo "crates/core/assets/input-probe.exe is out of date: run cargo make probe" >&2
   exit 1
 fi
 '''

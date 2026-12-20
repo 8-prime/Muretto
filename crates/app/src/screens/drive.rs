@@ -3,13 +3,14 @@
 use std::path::Path;
 
 use gpui_kit::{
-    App, Context, Div, Entity, EventEmitter, IntoElement, ObjectFit, Render, SharedString,
-    TestSupportExt as _, Window, div, img, pattern_slash, prelude::*, px, rgb,
+    AnyElement, App, Context, Div, Entity, EventEmitter, IntoElement, ObjectFit, Render,
+    SharedString, TestSupportExt as _, Window, div, img, pattern_slash, prelude::*, px, rgb,
 };
 use muretto_core::{
     Library, SessionConfig,
     session::{
-        AssistPreset, GridKind, SessionMode, TIME_MAX, TIME_MIN, TrackSurface, compass, format_time,
+        Aid, AssistPreset, Assists, GridKind, SessionMode, TIME_MAX, TIME_MIN, TrackSurface,
+        compass, format_time,
     },
 };
 
@@ -40,6 +41,12 @@ pub struct DriveScreen {
     surface: ChoiceField<TrackSurface>,
     /// `None` stands for assists set one by one in Settings.
     assists: ChoiceField<Option<AssistPreset>>,
+    abs: ChoiceField<Aid>,
+    traction_control: ChoiceField<Aid>,
+    stability: ChoiceField<u32>,
+    damage: ChoiceField<u32>,
+    tyre_wear: ChoiceField<u32>,
+    fuel_use: ChoiceField<u32>,
     ai_strength: RangeField,
     ai_aggression: RangeField,
     time: RangeField,
@@ -49,6 +56,8 @@ pub struct DriveScreen {
     /// What the layout and grid lists were last built for.
     listed_track: String,
     listed_car: String,
+    /// What the assists' lists were last built for.
+    listed_assists: Assists,
     all_skins: bool,
 }
 
@@ -126,9 +135,51 @@ impl DriveScreen {
                 cx,
                 |this, preset, _, cx| {
                     if let Some(preset) = preset {
-                        this.set_assists(cx, preset);
+                        this.set_assists(cx, |assists| *assists = preset.assists());
                     }
                 },
+            ),
+            abs: ChoiceField::new(
+                aids(),
+                &session.assists.abs,
+                window,
+                cx,
+                |this, aid, _, cx| this.set_assists(cx, |a| a.abs = aid),
+            ),
+            traction_control: ChoiceField::new(
+                aids(),
+                &session.assists.traction_control,
+                window,
+                cx,
+                |this, aid, _, cx| this.set_assists(cx, |a| a.traction_control = aid),
+            ),
+            stability: ChoiceField::new(
+                shares(session.assists.stability),
+                &session.assists.stability,
+                window,
+                cx,
+                |this, share, _, cx| this.set_assists(cx, |a| a.stability = share),
+            ),
+            damage: ChoiceField::new(
+                shares(session.assists.damage),
+                &session.assists.damage,
+                window,
+                cx,
+                |this, share, _, cx| this.set_assists(cx, |a| a.damage = share),
+            ),
+            tyre_wear: ChoiceField::new(
+                rates(session.assists.tyre_wear),
+                &session.assists.tyre_wear,
+                window,
+                cx,
+                |this, rate, _, cx| this.set_assists(cx, |a| a.tyre_wear = rate),
+            ),
+            fuel_use: ChoiceField::new(
+                rates(session.assists.fuel_use),
+                &session.assists.fuel_use,
+                window,
+                cx,
+                |this, rate, _, cx| this.set_assists(cx, |a| a.fuel_use = rate),
             ),
             ai_strength: RangeField::new(
                 (70., 100., 1.),
@@ -160,6 +211,7 @@ impl DriveScreen {
             }),
             listed_track: session.track_id.clone(),
             listed_car: session.car_id.clone(),
+            listed_assists: session.assists.clone(),
             all_skins: false,
             game,
         }
@@ -187,14 +239,33 @@ impl DriveScreen {
         self.laps.set(session.laps, window, cx);
         self.opponents.set(session.opponents, window, cx);
         self.start_position.set(session.start_position, window, cx);
-        self.assists.select(&session.assists.preset(), window, cx);
+        let assists = session.assists;
+        if self.listed_assists != assists {
+            self.assists.select(&assists.preset(), window, cx);
+            self.abs.select(&assists.abs, window, cx);
+            self.traction_control
+                .select(&assists.traction_control, window, cx);
+            for (field, options, value) in [
+                (
+                    &self.stability,
+                    shares(assists.stability),
+                    assists.stability,
+                ),
+                (&self.damage, shares(assists.damage), assists.damage),
+                (&self.tyre_wear, rates(assists.tyre_wear), assists.tyre_wear),
+                (&self.fuel_use, rates(assists.fuel_use), assists.fuel_use),
+            ] {
+                field.set_options(options, &value, window, cx);
+            }
+            self.listed_assists = assists;
+        }
     }
 
-    fn set_assists(&self, cx: &mut App, preset: AssistPreset) {
+    fn set_assists(&self, cx: &mut App, change: impl FnOnce(&mut Assists)) {
         self.game.update(cx, |game, cx| {
             // The session has them either way; a failure to keep them for
             // next time shows on the Settings screen.
-            let result = game.set_assists(cx, |assists| *assists = preset.assists());
+            let result = game.set_assists(cx, change);
             game.config_error = result.err().map(|e| e.to_string().into());
         });
     }
@@ -528,38 +599,20 @@ impl DriveScreen {
 
     fn assists_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let assists = self.game.read(cx).session().assists.clone();
-        let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
-        let percent = |value: u32| {
-            if value == 0 {
-                "Off".to_owned()
-            } else {
-                format!("{value}%")
-            }
-        };
-        let rate = |value: u32| {
-            if value == 0 {
-                "Off".to_owned()
-            } else {
-                format!("×{value}")
-            }
-        };
-        let row = |cells: [(&str, String); 3]| {
-            div().flex().gap(GAP).children(cells.map(|(name, value)| {
+        // Tighter than the other panels: there is a lot to set in here.
+        let row = || div().flex().gap(px(12.));
+        let set = |name: &str, control: AnyElement| field(name, control).gap(px(6.));
+        let toggle =
+            |id: &'static str, caption: &'static str, on: bool, change: fn(&mut Assists, bool)| {
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
-                    .child(label(name))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(rgb(color::TEXT))
-                            .child(value),
-                    )
-            }))
-        };
+                    .child(switch(id, on).caption(caption).on_toggle(cx.processor(
+                        move |this: &mut Self, on, _, cx| {
+                            this.set_assists(cx, |assists| change(assists, on))
+                        },
+                    )))
+            };
 
         panel("Assists & realism")
             .w(px(493.))
@@ -567,26 +620,105 @@ impl DriveScreen {
             .action(div().w(px(110.)).child(self.assists.element()))
             .child(
                 body()
-                    .child(row([
-                        ("ABS", assists.abs.label().to_owned()),
-                        (
-                            "Traction control",
-                            assists.traction_control.label().to_owned(),
-                        ),
-                        ("Stability", percent(assists.stability)),
-                    ]))
-                    .child(row([
-                        ("Damage", percent(assists.damage)),
-                        ("Tyre wear", rate(assists.tyre_wear)),
-                        ("Fuel use", rate(assists.fuel_use)),
-                    ]))
-                    .child(row([
-                        ("Ideal line", on_off(assists.ideal_line)),
-                        ("Auto clutch", on_off(assists.auto_clutch)),
-                        ("Tyre blankets", on_off(assists.tyre_blankets)),
-                    ])),
+                    .gap(px(12.))
+                    .child(
+                        row()
+                            .child(set("ABS", self.abs.element().into_any_element()))
+                            .child(set(
+                                "Traction control",
+                                self.traction_control.element().into_any_element(),
+                            ))
+                            .child(set(
+                                "Stability",
+                                self.stability.element().into_any_element(),
+                            )),
+                    )
+                    .child(
+                        row()
+                            .child(set("Damage", self.damage.element().into_any_element()))
+                            .child(set(
+                                "Tyre wear",
+                                self.tyre_wear.element().into_any_element(),
+                            ))
+                            .child(set("Fuel use", self.fuel_use.element().into_any_element())),
+                    )
+                    .child(
+                        row()
+                            .child(toggle(
+                                "assist-ideal-line",
+                                "Ideal line",
+                                assists.ideal_line,
+                                |a, on| a.ideal_line = on,
+                            ))
+                            .child(toggle(
+                                "assist-auto-shifter",
+                                "Auto gearbox",
+                                assists.auto_shifter,
+                                |a, on| a.auto_shifter = on,
+                            ))
+                            .child(toggle(
+                                "assist-auto-clutch",
+                                "Auto clutch",
+                                assists.auto_clutch,
+                                |a, on| a.auto_clutch = on,
+                            )),
+                    )
+                    .child(
+                        row()
+                            .child(toggle(
+                                "assist-tyre-blankets",
+                                "Tyre blankets",
+                                assists.tyre_blankets,
+                                |a, on| a.tyre_blankets = on,
+                            ))
+                            .child(toggle(
+                                "assist-auto-blip",
+                                "Auto blip",
+                                assists.auto_blip,
+                                |a, on| a.auto_blip = on,
+                            ))
+                            .child(div().flex_1()),
+                    ),
             )
     }
+}
+
+fn aids() -> Vec<(Aid, SharedString)> {
+    Aid::ALL
+        .into_iter()
+        .map(|aid| (aid, aid.label().into()))
+        .collect()
+}
+
+/// Steps of a quarter, and `current` when it is something in between.
+fn shares(current: u32) -> Vec<(u32, SharedString)> {
+    amounts([0, 25, 50, 75, 100], current, |share| format!("{share}%"))
+}
+
+fn rates(current: u32) -> Vec<(u32, SharedString)> {
+    amounts([0, 1, 2, 3, 4, 5], current, |rate| format!("×{rate}"))
+}
+
+fn amounts<const N: usize>(
+    steps: [u32; N],
+    current: u32,
+    show: fn(u32) -> String,
+) -> Vec<(u32, SharedString)> {
+    let mut steps = steps.to_vec();
+    if let Err(at) = steps.binary_search(&current) {
+        steps.insert(at, current);
+    }
+    steps
+        .into_iter()
+        .map(|step| {
+            let shown = if step == 0 {
+                "Off".to_owned()
+            } else {
+                show(step)
+            };
+            (step, shown.into())
+        })
+        .collect()
 }
 
 impl Render for DriveScreen {

@@ -5,7 +5,7 @@ use std::{
     io::{Read as _, Write as _},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -22,6 +22,7 @@ use muretto::{
 use muretto_core::{
     Error, Install, Library,
     group::{Code, Event, Group, Groups, Presence, Status, Viewed, relay::Memory},
+    input,
     online::{
         self, Column, Facet, Found, Lobby, Server, Slot,
         offers::{Kind, Offer},
@@ -238,6 +239,18 @@ impl online::Source for Paddock {
     }
 }
 
+/// Stands in for the wheels and pedals plugged in: whatever a test sends.
+#[derive(Default, Clone)]
+struct Bench(Arc<Mutex<Option<mpsc::Sender<input::Event>>>>);
+
+impl input::Source for Bench {
+    fn watch(&self, _: &Install) -> muretto_core::Result<input::Monitor> {
+        let (sender, events) = mpsc::channel();
+        *self.0.lock().unwrap() = Some(sender);
+        Ok(input::Monitor::new(events, ()))
+    }
+}
+
 /// Serves `body` once over HTTP on the loopback interface; returns its URL.
 fn serve_once(name: &str, body: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -268,6 +281,13 @@ fn zip_bytes(files: &[(&str, &str)]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+impl Bench {
+    fn send(&self, event: input::Event) {
+        let sender = self.0.lock().unwrap();
+        sender.as_ref().unwrap().send(event).unwrap();
+    }
+}
+
 fn open(cx: &mut TestAppContext, root: &Path) -> (AnyWindowHandle, Entity<Game>, Entity<Shell>) {
     open_with(cx, root, Shelf { online: true }, Paddock::default())
 }
@@ -290,7 +310,8 @@ fn open_with_groups(
     servers: Paddock,
     groups: Memory,
 ) -> (AnyWindowHandle, Entity<Game>, Entity<Shell>) {
-    open_sized(cx, root, patches, servers, groups, px(900.))
+    let bench = Bench::default();
+    open_sized(cx, root, patches, servers, groups, bench, px(900.))
 }
 
 /// Opens Muretto in a window `height` tall.
@@ -300,6 +321,7 @@ fn open_sized(
     patches: Shelf,
     servers: Paddock,
     groups: Memory,
+    bench: Bench,
     height: gpui_kit::Pixels,
 ) -> (AnyWindowHandle, Entity<Game>, Entity<Shell>) {
     let install = Install::at(root.to_path_buf(), None);
@@ -326,6 +348,7 @@ fn open_sized(
                     group_relay: Some(Arc::new(groups)),
                     prefs: Some(root.parent().unwrap().join("settings.json")),
                     hosts: Some(saved_hosts(root)),
+                    input: Arc::new(bench),
                 };
                 cx.new(|cx| Shell::with_content(install, library, sources, window, cx))
             },
@@ -1233,6 +1256,173 @@ fn controls_are_inverted_switched_and_saved_as_a_preset(cx: &mut TestAppContext)
     assert!(cfg_file(&root, "controls.ini").contains("INPUT_METHOD=X360"));
 }
 
+/// A game folder whose wheel has not been set up.
+fn unbound_wheel(root: &Path) {
+    std::fs::write(
+        root.join("cfg/controls.ini"),
+        "[HEADER]\nINPUT_METHOD=KEYBOARD\n[CONTROLLERS]\n[STEER]\nJOY=-1\nAXLE=-1\nSCALE=1\n\
+         [THROTTLE]\nJOY=-1\nAXLE=-1\n[BRAKES]\nJOY=-1\nAXLE=-1\nGAMMA=2.4\n\
+         [CLUTCH]\nJOY=-1\nAXLE=-1\n[GEARUP]\nJOY=-1\nBUTTON=-1\nKEY=0x20\n\
+         [GEARDN]\nJOY=-1\nBUTTON=-1\n[ACTION_HORN]\nJOY=-1\nBUTTON=-1\n",
+    )
+    .unwrap();
+}
+
+/// What is plugged into a [`Bench`], and the wheel among it.
+struct Wheel {
+    bench: Bench,
+    state: input::State,
+}
+
+impl Wheel {
+    fn plug_in(bench: &Bench) -> Self {
+        let device = |index, name: &str| input::Device {
+            index,
+            product: format!("0000000{index}-0000"),
+            instance: String::new(),
+            name: name.to_owned(),
+        };
+        bench.send(input::Event::Devices(vec![
+            device(0, "Pad"),
+            device(1, "Wheel Base"),
+        ]));
+        let mut state = input::State::default();
+        state.axes[2] = 1.;
+        state.axes[3] = 1.;
+        Self {
+            bench: bench.clone(),
+            state,
+        }
+    }
+
+    fn change(&mut self, change: impl Fn(&mut input::State)) {
+        change(&mut self.state);
+        self.bench.send(input::Event::Moved(1, self.state.clone()));
+    }
+
+    fn press(&mut self, axis: usize, to: f32) {
+        for at in [0.5, to, 0.5, 1.] {
+            self.change(|state| state.axes[axis] = at);
+        }
+    }
+
+    fn tap(&mut self, button: u32) {
+        self.change(|state| state.buttons = 1 << button);
+        self.change(|state| state.buttons = 0);
+    }
+}
+
+/// Lets the dialog see what was done, and a pedal come to rest.
+fn rest(cx: &mut TestAppContext) {
+    for _ in 0..4 {
+        settle(cx);
+    }
+}
+
+#[gpui_kit::test]
+fn a_wheel_is_set_up_by_driving_it(cx: &mut TestAppContext) {
+    let root = game_folder("wheel");
+    unbound_wheel(&root);
+    let bench = Bench::default();
+    let (window, _, shell) = open_sized(
+        cx,
+        &root,
+        Shelf { online: true },
+        Paddock::default(),
+        Memory::default(),
+        bench.clone(),
+        px(900.),
+    );
+    act(cx, window, |window, cx| window.click(SETTINGS, cx));
+    act(cx, window, |window, cx| window.click(CONTROLS_PAGE, cx));
+    act(cx, window, |window, cx| window.click("input-wheel", cx));
+    act(cx, window, |window, cx| window.click("wheel-setup", cx));
+    let mut wheel = Wheel::plug_in(&bench);
+    wheel.change(|state| state.axes[0] = -0.01);
+    wheel.change(|state| state.axes[0] = -0.3);
+    settle(cx);
+    wheel.press(2, 0.14);
+    rest(cx);
+    wheel.press(3, -1.);
+    rest(cx);
+    // No clutch pedal.
+    act(cx, window, |window, cx| window.click("wheel-skip", cx));
+    wheel.tap(1);
+    settle(cx);
+    wheel.tap(0);
+    settle(cx);
+
+    // Nothing is written until the player has tried it.
+    assert!(cfg_file(&root, "controls.ini").contains("[GEARUP]\r\nJOY=-1"));
+    act(cx, window, |window, cx| window.click("wheel-save", cx));
+    cx.update(|cx| assert!(!shell.read(cx).is_binding()));
+    let written = cfg_file(&root, "controls.ini");
+    for lines in [
+        "INPUT_METHOD=WHEEL",
+        "CON1=Wheel Base",
+        "[STEER]\r\nJOY=1\r\nAXLE=0\r\nSCALE=1",
+        "[THROTTLE]\r\nJOY=1\r\nAXLE=2\r\nMIN=0.983\r\nMAX=0.157",
+        "[BRAKES]\r\nJOY=1\r\nAXLE=3\r\nGAMMA=2.4\r\nMIN=0.96\r\nMAX=-0.96",
+        "[CLUTCH]\r\nJOY=-1",
+        "[GEARUP]\r\nJOY=1\r\nBUTTON=1\r\nKEY=0x20",
+        "[GEARDN]\r\nJOY=1\r\nBUTTON=0",
+    ] {
+        assert!(written.contains(lines), "{lines} in {written}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_single_button_is_bound_and_taken_off_again(cx: &mut TestAppContext) {
+    let root = game_folder("wheel-button");
+    unbound_wheel(&root);
+    let bench = Bench::default();
+    let (window, _, shell) = open_sized(
+        cx,
+        &root,
+        Shelf { online: true },
+        Paddock::default(),
+        Memory::default(),
+        bench.clone(),
+        px(900.),
+    );
+    act(cx, window, |window, cx| window.click(SETTINGS, cx));
+    act(cx, window, |window, cx| window.click(CONTROLS_PAGE, cx));
+    act(cx, window, |window, cx| window.click("input-wheel", cx));
+
+    // Escape leaves everything as it was.
+    let shift_up = ("button-bind", 0usize);
+    act(cx, window, |window, cx| window.click(shift_up, cx));
+    cx.update(|cx| assert!(shell.read(cx).is_binding()));
+    act(cx, window, |window, cx| window.press("escape", cx));
+    cx.update(|cx| assert!(!shell.read(cx).is_binding()));
+    assert!(cfg_file(&root, "controls.ini").contains("[GEARUP]\r\nJOY=-1"));
+
+    act(cx, window, |window, cx| window.click(shift_up, cx));
+    Wheel::plug_in(&bench).tap(7);
+    settle(cx);
+    cx.update(|cx| assert!(!shell.read(cx).is_binding()));
+    assert!(cfg_file(&root, "controls.ini").contains("[GEARUP]\r\nJOY=1\r\nBUTTON=7"));
+
+    act(cx, window, |window, cx| window.click(shift_up, cx));
+    Wheel::plug_in(&bench);
+    settle(cx);
+    act(cx, window, |window, cx| window.click("wheel-clear", cx));
+    cx.update(|cx| assert!(!shell.read(cx).is_binding()));
+    assert!(cfg_file(&root, "controls.ini").contains("[GEARUP]\r\nJOY=-1\r\nBUTTON=-1"));
+}
+
+#[gpui_kit::test]
+fn assists_are_switched_beside_the_session(cx: &mut TestAppContext) {
+    let root = game_folder("assists-drive");
+    let (window, game, _) = open(cx, &root);
+    cx.update(|cx| assert!(!game.read(cx).session().assists.auto_shifter));
+    act(cx, window, |window, cx| {
+        window.click("assist-auto-shifter", cx)
+    });
+    cx.update(|cx| assert!(game.read(cx).session().assists.auto_shifter));
+    assert!(cfg_file(&root, "assists.ini").contains("AUTO_SHIFTER=1"));
+}
+
 #[gpui_kit::test]
 fn searching_settings_opens_the_page_that_has_it(cx: &mut TestAppContext) {
     let root = game_folder("settings-search");
@@ -1320,6 +1510,7 @@ fn a_host_is_added_given_a_preset_and_runs_it_after_its_content_goes_up(cx: &mut
         Shelf { online: true },
         Paddock::default(),
         Memory::default(),
+        Bench::default(),
         px(HEIGHT),
     );
 

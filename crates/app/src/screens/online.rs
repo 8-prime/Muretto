@@ -156,6 +156,8 @@ pub struct OnlineScreen {
     fetched: Option<(SharedString, bool)>,
     show_traffic: bool,
     launch: Launch,
+    /// The game was asked to start and has not got going yet.
+    joining: bool,
     /// The game's flag pictures, for the servers' countries.
     flags: Flags,
     search: Entity<InputState>,
@@ -239,6 +241,7 @@ impl OnlineScreen {
             fetched: None,
             show_traffic: false,
             launch: Launch::Idle,
+            joining: false,
             flags,
             search,
             password,
@@ -944,7 +947,7 @@ impl OnlineScreen {
 
     /// Writes the server into the session and starts the game.
     pub fn join(&mut self, cx: &mut Context<Self>) {
-        if !self.can_join(cx) {
+        if self.joining || !self.can_join(cx) {
             return;
         }
         let (Some(listed), Some(car), Some(player)) =
@@ -970,22 +973,25 @@ impl OnlineScreen {
             password: &password,
         };
         let server = listed.server.clone();
-        let started = std::time::SystemTime::now();
-        self.launch = match launch::join(&game.install, &join) {
-            Ok(child) => {
-                let install = game.install.clone();
-                crate::game::watch(child, started, install, cx, |this, ended| {
-                    this.launch = ended;
-                });
-                Launch::Started
-            }
-            Err(error) => Launch::Failed(error.to_string().into()),
-        };
-        if self.launch == Launch::Started {
-            let _ = self.saved.joined(&server);
-            self.filter.scope = self.scope();
-            self.refilter();
-        }
+        let race_ini = join.race_ini();
+        let (install, input) = (game.install.clone(), game.input.clone());
+        self.joining = true;
+        self.launch = Launch::Started;
+        crate::game::run(
+            install,
+            cx,
+            move |install| launch::join(install, &race_ini, &*input),
+            move |this, launch, cx| {
+                if std::mem::take(&mut this.joining) && launch == Launch::Started {
+                    let _ = this.saved.joined(&server);
+                    this.filter.scope = this.scope();
+                    this.refilter();
+                }
+                this.launch = launch;
+                this.game.update(cx, |game, cx| game.reload_config(cx));
+                cx.notify();
+            },
+        );
         cx.notify();
     }
 
