@@ -41,7 +41,7 @@ The interface follows `docs/design/AC Launcher — UI Design.pdf`.
 | `crates/group-server` | The server friends' groups meet on (see [Groups](#groups)). Not part of the app build. |
 | `crates/host-protocol` | What Muretto and the host agent say to each other: server presets and the content a server needs. |
 | `crates/host-agent` | Runs AssettoServer for Muretto (see [Hosting](#hosting)). Not part of the app build. |
-| `crates/app` | The window. `theme.rs` holds colours and type, `ui/` the controls, `shell.rs` the frame, `screens/` one file per screen. |
+| `crates/app` | The window. `theme.rs` holds colours and type, `cli.rs` the commands, `ui/` the controls, `shell.rs` the frame, `screens/` one file per screen. |
 
 ## Running
 
@@ -69,6 +69,26 @@ cargo make shot online.png section:2 wait=4000 input-state "type=drift" server:0
 
 `wait=<ms>` lets background work such as pings land; `type=<text>` types
 into whatever has focus.
+
+## Command line
+
+Without arguments Muretto opens its window. With a command it works in the
+terminal instead:
+
+```sh
+muretto drive hotlap --car ks_porsche_911_gt3_r_2016 --track spa
+muretto drive race --car "458 gt2" --track "brands hatch" --layout gp --laps 5 --opponents 11
+muretto cars gt3        # what is installed, with the ids --car takes
+muretto tracks
+muretto skins "458 gt2"
+muretto weather
+muretto --help          # every command; `muretto drive --help` every option
+```
+
+Cars, tracks, skins, layouts and weather go by id, name, or any words that
+pick out just one. What `drive` is not told starts as it does in the window.
+It stays until the game closes, keeps the screen on meanwhile, and exits
+with 1 if the game failed or crashed.
 
 ## Wheels
 

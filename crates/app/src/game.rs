@@ -100,7 +100,7 @@ impl Game {
         }
         self.library = Arc::new(library);
         self.installed_revision += 1;
-        self.fit();
+        self.session.fit(&self.library);
         cx.notify();
     }
 
@@ -154,21 +154,9 @@ impl Game {
     /// Changes the session, then brings dependent values back into range.
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut SessionConfig)) {
         change(&mut self.session);
-        self.fit();
+        self.session.fit(&self.library);
         self.launch = Launch::Idle;
         cx.notify();
-    }
-
-    /// Brings values that depend on others back into range.
-    fn fit(&mut self) {
-        let max_opponents = self.session.max_opponents(&self.library);
-        let session = &mut self.session;
-        session.laps = session.laps.clamp(1, 999);
-        session.opponents = session.opponents.min(max_opponents);
-        if session.mode.has_opponents() && max_opponents > 0 {
-            session.opponents = session.opponents.max(1);
-        }
-        session.start_position = session.start_position.clamp(1, session.opponents + 1);
     }
 
     pub fn set_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
@@ -176,27 +164,17 @@ impl Game {
     }
 
     pub fn set_car(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(car) = self.library.car(id).filter(|car| car.owned) else {
-            return;
-        };
-        let skin = car.skins.first().map(|s| s.id.clone()).unwrap_or_default();
-        let id = car.id.clone();
-        self.edit(cx, |session| {
-            session.car_id = id;
-            session.skin_id = skin;
-        });
+        let library = self.library.clone();
+        if let Some(car) = library.car(id).filter(|car| car.owned) {
+            self.edit(cx, |session| session.set_car(car));
+        }
     }
 
     pub fn set_track(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(track) = self.library.track(id).filter(|track| track.owned) else {
-            return;
-        };
-        let layout = track.layouts[0].id.clone();
-        let id = track.id.clone();
-        self.edit(cx, |session| {
-            session.track_id = id;
-            session.layout_id = layout;
-        });
+        let library = self.library.clone();
+        if let Some(track) = library.track(id).filter(|track| track.owned) {
+            self.edit(cx, |session| session.set_track(track));
+        }
     }
 
     /// Reads the settings files again: the game saves some of them itself,
