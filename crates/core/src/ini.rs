@@ -75,6 +75,13 @@ impl Ini {
     pub fn section_names(&self) -> impl Iterator<Item = &str> {
         self.sections.iter().map(|(n, _)| n.as_str())
     }
+
+    /// Every section with its entries, in file order.
+    pub fn sections(&self) -> impl Iterator<Item = (&str, &[(String, String)])> {
+        self.sections
+            .iter()
+            .map(|(name, entries)| (name.as_str(), entries.as_slice()))
+    }
 }
 
 impl Display for Ini {

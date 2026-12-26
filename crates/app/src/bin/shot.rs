@@ -5,8 +5,10 @@
 //!
 //! Element ids after the path are clicked in order before the picture is
 //! taken, e.g. `change-car` to capture the car list or `section:4` for the
-//! fifth section. `drop=<file>` hands a file to the open get-a-mod dialog;
-//! `type=<text>` types into whatever has focus; `wait=<ms>` waits for
+//! fifth section. `drop=<file>` hands a file to the open get-a-mod dialog,
+//! or with none open installs what is in it as a drop on the
+//! window does; `drag=<file>` holds a file over the window without letting
+//! go; `type=<text>` types into whatever has focus; `wait=<ms>` waits for
 //! background work.
 
 use std::{sync::Arc, time::Duration};
@@ -77,10 +79,33 @@ fn main() {
         // "drop=/path/to.zip" hands a file to the open get-a-mod dialog, as
         // dropping it on the window would.
         if let Some(path) = id.strip_prefix("drop=") {
-            cx.update(|cx| {
-                let dialog = shell.read(cx).getting().expect("a dialog is open").clone();
-                dialog.update(cx, |dialog, cx| dialog.accept(path.into(), cx));
-            });
+            let getting = cx.update(|cx| shell.read(cx).getting().cloned());
+            match getting {
+                Some(dialog) => {
+                    cx.update(|cx| dialog.update(cx, |dialog, cx| dialog.accept(path.into(), cx)))
+                }
+                None => cx
+                    .update_window(window, |_, window, cx| {
+                        shell.update(cx, |shell, cx| shell.install(Some(path.into()), window, cx))
+                    })
+                    .expect("the file is dropped"),
+            }
+            settle(&mut cx);
+            continue;
+        }
+        // "drag=/path/to.zip" holds a file over the middle of the window.
+        if let Some(path) = id.strip_prefix("drag=") {
+            use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput, point};
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::FileDrop(FileDropEvent::Entered {
+                        position: point(px(720.), px(450.)),
+                        paths: ExternalPaths(vec![path.into()].into()),
+                    }),
+                    cx,
+                );
+            })
+            .expect("the file is dragged");
             settle(&mut cx);
             continue;
         }

@@ -1,7 +1,8 @@
-//! Cars and tracks, from however their authors packed them: a zip or 7z
-//! archive, or a folder the player unpacked themselves. Archives hold one
-//! car or a pack of dozens, laid out as the game folder or not, so the
-//! contents are searched for anything that looks like a car or a track.
+//! Cars, tracks, in-game apps and post-processing filters, from however
+//! their authors packed them: a zip or 7z archive, the folder the player
+//! unpacked themselves, or a filter's lone `.ini`. Archives hold one car or
+//! a pack of dozens, laid out as the game folder or not, so the contents
+//! are searched for anything that looks like something the game uses.
 //!
 //! Content already in the game folder is never touched: the player's copy
 //! may be newer or modified.
@@ -13,20 +14,29 @@ use std::{
 };
 
 use super::{Progress, Receipt, STATE_DIR, Stage, create_parent};
-use crate::{Error, Install, Result, io_err, online::offers::Kind};
+use crate::{
+    Error, Install, Result, extras::AppKind, ini::Ini, io_err, lenient, online::offers::Kind,
+};
 
 /// What an installation added and what it left alone.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Added {
     pub cars: Vec<String>,
     pub tracks: Vec<String>,
-    /// Folder names of content the game folder already had.
+    /// Folder names of Python and Lua apps.
+    pub apps: Vec<String>,
+    /// Post-processing filters, by file name without `.ini`.
+    pub filters: Vec<String>,
+    /// Names of things the game folder already had.
     pub kept: Vec<String>,
 }
 
 impl Added {
     pub fn is_empty(&self) -> bool {
-        self.cars.is_empty() && self.tracks.is_empty()
+        self.cars.is_empty()
+            && self.tracks.is_empty()
+            && self.apps.is_empty()
+            && self.filters.is_empty()
     }
 }
 
@@ -38,7 +48,52 @@ pub fn receipt_id(kind: Kind, id: &str) -> String {
     }
 }
 
-/// Installs every car and track found in `source`, an archive or a folder.
+/// The receipt id for an app Muretto installed.
+pub fn app_receipt_id(kind: AppKind, id: &str) -> String {
+    match kind {
+        AppKind::Python => format!("python-app-{id}"),
+        AppKind::Lua => format!("lua-app-{id}"),
+    }
+}
+
+/// The receipt id for a post-processing filter Muretto installed.
+pub fn filter_receipt_id(id: &str) -> String {
+    format!("filter-{id}")
+}
+
+/// Something found in what the player gave Muretto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Car,
+    Track,
+    App(AppKind),
+    Filter,
+}
+
+impl Found {
+    /// Where it goes in the game folder.
+    fn place(self, name: &str) -> String {
+        match self {
+            Found::Car => format!("content/cars/{name}"),
+            Found::Track => format!("content/tracks/{name}"),
+            Found::App(AppKind::Python) => format!("apps/python/{name}"),
+            Found::App(AppKind::Lua) => format!("apps/lua/{name}"),
+            Found::Filter => format!("system/cfg/ppfilters/{name}.ini"),
+        }
+    }
+
+    fn receipt(self, name: &str) -> String {
+        match self {
+            Found::Car => receipt_id(Kind::Car, name),
+            Found::Track => receipt_id(Kind::Track, name),
+            Found::App(kind) => app_receipt_id(kind, name),
+            Found::Filter => filter_receipt_id(name),
+        }
+    }
+}
+
+/// Installs every car, track, app and filter found in `source`: an
+/// archive, a folder or a filter's `.ini`.
 pub fn install_content(install: &Install, source: &Path, progress: &Progress) -> Result<Added> {
     let root = &install.root;
     let staging = root.join(STATE_DIR).join("staging").join("content");
@@ -48,6 +103,12 @@ pub fn install_content(install: &Install, source: &Path, progress: &Progress) ->
     let result = (|| {
         let searched = if from_folder {
             source.to_path_buf()
+        } else if is_ini(source) {
+            let name = source.file_name().unwrap_or_default();
+            let copy = staging.join(name);
+            create_parent(&copy)?;
+            std::fs::copy(source, &copy).map_err(io_err(&copy))?;
+            staging.clone()
         } else {
             unpack(source, &staging, progress)?;
             staging.clone()
@@ -59,41 +120,45 @@ pub fn install_content(install: &Install, source: &Path, progress: &Progress) ->
         let items = find(&searched, &fallback);
         if items.is_empty() {
             return Err(Error::Archive(
-                "No car or track was found in it. A car's folder has a data.acd or ui/ui_car.json; a track's has ui_track.json under ui."
+                "Nothing the game uses was found in it. A car's folder has a data.acd or ui/ui_car.json; a track's has ui_track.json under ui; an app's folder has a script named after it; a filter is an .ini from system/cfg/ppfilters."
                     .to_owned(),
             ));
         }
 
         let mut added = Added::default();
         progress.begin(Stage::Installing, Some(items.len() as u64));
-        for (kind, name, dir) in items {
-            let folder = match kind {
-                Kind::Car => "cars",
-                Kind::Track => "tracks",
-            };
-            let relative = format!("content/{folder}/{name}");
+        for (found, name, path) in items {
+            let relative = found.place(&name);
             let target = root.join(&relative);
-            if target.exists() {
+            if taken(&target) {
                 added.kept.push(name);
                 continue;
             }
             create_parent(&target)?;
             let mut files = Vec::new();
-            list_files(&dir, &relative, &mut files);
-            if from_folder {
-                copy_dir(&dir, &target)?;
+            if path.is_dir() {
+                list_files(&path, &relative, &mut files);
             } else {
-                std::fs::rename(&dir, &target).map_err(io_err(&target))?;
+                files.push(relative.clone());
+            }
+            if !from_folder {
+                std::fs::rename(&path, &target).map_err(io_err(&target))?;
+            } else if path.is_dir() {
+                copy_dir(&path, &target)?;
+            } else {
+                std::fs::copy(&path, &target).map_err(io_err(&target))?;
             }
             Receipt {
-                id: receipt_id(kind, &name),
+                id: found.receipt(&name),
                 version: String::new(),
                 files,
             }
             .save(root)?;
-            match kind {
-                Kind::Car => added.cars.push(name),
-                Kind::Track => added.tracks.push(name),
+            match found {
+                Found::Car => added.cars.push(name),
+                Found::Track => added.tracks.push(name),
+                Found::App(_) => added.apps.push(name),
+                Found::Filter => added.filters.push(name),
             }
             let _ = progress.advance(1);
         }
@@ -121,24 +186,47 @@ pub fn install_offer(install: &Install, url: &str, progress: &Progress) -> Resul
     result
 }
 
-/// Cars and tracks under `dir`: (kind, folder name, where). A car or track
-/// at the very top takes `fallback` as its name.
-fn find(dir: &Path, fallback: &str) -> Vec<(Kind, String, PathBuf)> {
+/// Whether the game folder has `target` already. Under Proton the game
+/// sees names without regard to case, so `Moody.ini` is `moody.ini`.
+fn taken(target: &Path) -> bool {
+    if target.exists() {
+        return true;
+    }
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().to_lowercase() == name)
+}
+
+/// Everything installable under `dir`: (what, name, where). A car, track
+/// or app at the very top takes its name from `fallback`, the archive's.
+fn find(dir: &Path, fallback: &str) -> Vec<(Found, String, PathBuf)> {
     let mut found = Vec::new();
     let mut queue = vec![(dir.to_path_buf(), 0)];
     while let Some((current, depth)) = queue.pop() {
+        let top = current == dir;
         if let Some(kind) = kind_of(&current) {
-            let name = if current == dir {
+            let name = if top {
                 fallback.to_owned()
             } else {
-                current
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                file_name(&current)
             };
             if !name.is_empty() {
-                found.push((kind, name, current));
+                let found_as = match kind {
+                    Kind::Car => Found::Car,
+                    Kind::Track => Found::Track,
+                };
+                found.push((found_as, name, current));
             }
+            continue;
+        }
+        if let Some((kind, name)) = app_of(&current, top.then_some(fallback)) {
+            found.push((Found::App(kind), name, current));
             continue;
         }
         if depth >= 8 {
@@ -147,16 +235,36 @@ fn find(dir: &Path, fallback: &str) -> Vec<(Kind, String, PathBuf)> {
         let Ok(entries) = std::fs::read_dir(&current) else {
             continue;
         };
+        let filters_folder = file_name(&current).eq_ignore_ascii_case("ppfilters");
         for entry in entries.flatten() {
             let path = entry.path();
-            let skipped = entry.file_name() == "__MACOSX";
-            if path.is_dir() && !skipped {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // The patch's own configs hold INIs that are no filters.
+            if name == "__MACOSX"
+                || name.starts_with("._")
+                || name.eq_ignore_ascii_case("extension")
+            {
+                continue;
+            }
+            if path.is_dir() {
                 queue.push((path, depth + 1));
+            } else if is_filter(&path, filters_folder) {
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                found.push((Found::Filter, stem, path));
             }
         }
     }
     found.sort_by(|a, b| a.1.cmp(&b.1));
     found
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn kind_of(dir: &Path) -> Option<Kind> {
@@ -173,6 +281,97 @@ fn kind_of(dir: &Path) -> Option<Kind> {
         .flatten()
         .any(|layout| layout.path().join("ui_track.json").is_file());
     has_layouts.then_some(Kind::Track)
+}
+
+/// An app's folder and the name the game loads it by: the game runs
+/// `apps/python/X/X.py`, and the patch `apps/lua/X/X.lua` beside a
+/// `manifest.ini`. At the top of an archive the folder has no name of its
+/// own, so the script names it.
+fn app_of(dir: &Path, top: Option<&str>) -> Option<(AppKind, String)> {
+    let scripts = |extension: &str| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+            })
+            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+            .collect()
+    };
+    let named = |stems: Vec<String>| -> Option<String> {
+        match top {
+            None => {
+                let name = file_name(dir);
+                stems
+                    .iter()
+                    .any(|stem| stem.eq_ignore_ascii_case(&name))
+                    .then_some(name)
+            }
+            Some(fallback) => stems
+                .iter()
+                .find(|stem| stem.eq_ignore_ascii_case(fallback))
+                .cloned()
+                .or_else(|| (stems.len() == 1).then(|| stems[0].clone())),
+        }
+    };
+    // `system` is the game's own, which every app imports.
+    if let Some(name) = named(scripts("py")).filter(|name| !name.eq_ignore_ascii_case("system")) {
+        return Some((AppKind::Python, name));
+    }
+    if dir.join("manifest.ini").is_file()
+        && let Some(name) = named(scripts("lua"))
+    {
+        return Some((AppKind::Lua, name));
+    }
+    None
+}
+
+fn is_ini(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+}
+
+/// Sections only a post-processing filter has.
+const FILTER_SECTIONS: &[&str] = &[
+    "YEBIS",
+    "TONEMAPPING",
+    "AUTO_EXPOSURE",
+    "GLARE",
+    "GODRAYS",
+    "DOF",
+    "CHROMATIC_ABERRATION",
+    "VIGNETTING",
+    "HEAT_SHIMMER",
+    "AIRYDISC",
+    "LENSDISTORTION",
+    "DIAPHRAGM",
+];
+
+/// Whether `path` is a filter: any `.ini` in a `ppfilters` folder, or
+/// one elsewhere with a filter's sections.
+fn is_filter(path: &Path, in_filters_folder: bool) -> bool {
+    if !is_ini(path) {
+        return false;
+    }
+    if in_filters_folder {
+        return true;
+    }
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() < 1 << 20);
+    let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else {
+        return false;
+    };
+    let ini = Ini::parse(&lenient::decode(&bytes));
+    ini.section_names()
+        .filter(|name| FILTER_SECTIONS.contains(&name.to_uppercase().as_str()))
+        .count()
+        >= 2
 }
 
 /// Every file under `dir`, as paths under `prefix`.
@@ -222,7 +421,7 @@ fn format_of(archive: &Path) -> Result<Format> {
         [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c] => Ok(Format::SevenZip),
         [b'R', b'a', b'r', b'!', ..] => Ok(Format::Rar),
         _ => Err(Error::Archive(format!(
-            "{} is not a zip or 7z archive.",
+            "{} is not a zip or 7z archive, nor a filter's .ini.",
             archive.display()
         ))),
     }
@@ -414,7 +613,7 @@ mod tests {
         let install = game(&dir);
         zip_of(&dir.join("notes.zip"), &[("notes/readme.txt", "hi")]);
         let error = install_content(&install, &dir.join("notes.zip"), &Progress::new());
-        assert!(matches!(error, Err(Error::Archive(m)) if m.contains("No car or track")));
+        assert!(matches!(error, Err(Error::Archive(m)) if m.contains("Nothing the game uses")));
         std::fs::write(dir.join("car.rar"), b"Rar!\x1a\x07\x01\x00").unwrap();
         let error = install_content(&install, &dir.join("car.rar"), &Progress::new());
         assert!(matches!(error, Err(Error::Archive(m)) if m.contains("RAR")));
@@ -434,5 +633,69 @@ mod tests {
             std::fs::read_to_string(install.root.join("content/cars/seven_car/data.acd")).unwrap(),
             "acd"
         );
+    }
+
+    #[test]
+    fn apps_and_filters_are_found_however_they_were_packed() {
+        let dir = temp_dir("content-extras");
+        let install = game(&dir);
+        let filter = "[YEBIS]\nENABLED=1\n[TONEMAPPING]\nFUNCTION=1\n";
+        zip_of(
+            &dir.join("pack.zip"),
+            &[
+                // An app in the game folder's layout, with its own modules…
+                ("Pack/apps/python/Delta/Delta.py", "import ac"),
+                ("Pack/apps/python/Delta/lib/helper.py", ""),
+                // …the game's own, which apps carry along…
+                ("Pack/apps/python/system/acsys.py", ""),
+                // …a Lua app for the patch…
+                ("Pack/apps/lua/Pit Wall/Pit Wall.lua", ""),
+                (
+                    "Pack/apps/lua/Pit Wall/manifest.ini",
+                    "[ABOUT]\nNAME=Pit Wall\n",
+                ),
+                // …filters where the game keeps them and loose…
+                ("Pack/system/cfg/ppfilters/Moody.ini", "[COLOR]\n"),
+                ("Pack/Sharp.ini", filter),
+                // …and INIs that are no filters.
+                ("Pack/extension/config/Bright.ini", filter),
+                ("Pack/settings.ini", "[COLOR]\nSATURATION=1\n"),
+            ],
+        );
+        let added = install_content(&install, &dir.join("pack.zip"), &Progress::new()).unwrap();
+        assert_eq!(added.apps, ["Delta", "Pit Wall"]);
+        assert_eq!(added.filters, ["Moody", "Sharp"]);
+        assert!(added.cars.is_empty() && added.tracks.is_empty());
+        let root = &install.root;
+        assert!(root.join("apps/python/Delta/lib/helper.py").is_file());
+        assert!(!root.join("apps/python/system").exists());
+        assert!(root.join("apps/lua/Pit Wall/manifest.ini").is_file());
+        assert!(root.join("system/cfg/ppfilters/Sharp.ini").is_file());
+        assert!(!root.join("system/cfg/ppfilters/Bright.ini").exists());
+        assert!(!root.join("system/cfg/ppfilters/settings.ini").exists());
+
+        // An app at the very top of its archive is named by its script.
+        zip_of(
+            &dir.join("gmeter-v2.zip"),
+            &[("gMeter.py", ""), ("bg.png", "")],
+        );
+        let added =
+            install_content(&install, &dir.join("gmeter-v2.zip"), &Progress::new()).unwrap();
+        assert_eq!(added.apps, ["gMeter"]);
+        assert!(root.join("apps/python/gMeter/bg.png").is_file());
+
+        // A lone filter, whatever the case of a filter already there.
+        std::fs::write(dir.join("moody.ini"), filter).unwrap();
+        std::fs::write(dir.join("Vivid.ini"), filter).unwrap();
+        let added = install_content(&install, &dir.join("moody.ini"), &Progress::new()).unwrap();
+        assert_eq!(added.kept, ["moody"]);
+        let added = install_content(&install, &dir.join("Vivid.ini"), &Progress::new()).unwrap();
+        assert_eq!(added.filters, ["Vivid"]);
+        assert!(dir.join("Vivid.ini").is_file(), "the player's file stays");
+
+        assert!(uninstall(root, &app_receipt_id(AppKind::Python, "Delta")).unwrap());
+        assert!(!root.join("apps/python/Delta").exists());
+        assert!(uninstall(root, &filter_receipt_id("Vivid")).unwrap());
+        assert!(!root.join("system/cfg/ppfilters/Vivid.ini").exists());
     }
 }

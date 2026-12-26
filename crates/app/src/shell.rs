@@ -2,9 +2,10 @@
 //! middle, and the next session with its launch button along the bottom.
 
 use gpui_kit::{
-    AnyElement, App, Context, Decorations, Div, Entity, Font, FontFallbacks, FontFeatures,
-    FontStyle, FontWeight, Global, IntoElement, MouseButton, Render, SharedString, Stateful,
-    Subscription, TestSupportExt as _, Window, WindowControlArea, div, prelude::*, px, rgb, svg,
+    AnyElement, App, Context, Decorations, Div, Entity, ExternalPaths, Font, FontFallbacks,
+    FontFeatures, FontStyle, FontWeight, Global, IntoElement, MouseButton, PathPromptOptions,
+    Render, SharedString, Stateful, Subscription, TestSupportExt as _, Window, WindowControlArea,
+    div, prelude::*, px, rgb, svg,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -23,8 +24,10 @@ use crate::{
     APP_NAME,
     game::{Game, Launch},
     screens::{
+        content::{ContentScreen, ContentScreenEvent, Tab as ContentTab},
         drive::{DriveEvent, DriveScreen},
         friends::GroupSetup,
+        get_content::{ContentDialog, ContentEvent},
         get_mod::{GetDialog, GetEvent},
         host::HostScreen,
         online::{OnlineScreen, Tab},
@@ -32,7 +35,7 @@ use crate::{
         settings::{SettingsEvent, SettingsScreen},
         wheel::{WheelDialog, WheelEvent},
     },
-    theme::{PAGE, color, font},
+    theme::{PAGE, RADIUS, alpha, color, font},
     ui::{button, display, label, launch_button, muted, slant, tracked},
 };
 
@@ -86,6 +89,7 @@ enum Stage {
     Ready {
         game: Entity<Game>,
         drive: Entity<DriveScreen>,
+        content: Entity<ContentScreen>,
         online: Entity<OnlineScreen>,
         host: Entity<HostScreen>,
         settings: Entity<SettingsScreen>,
@@ -164,12 +168,16 @@ pub struct Shell {
     tabs: [usize; SECTIONS.len()],
     picker: Option<(Entity<Picker>, Subscription)>,
     getting: Option<(Entity<GetDialog>, Subscription)>,
+    /// Content being installed from the player's own disk.
+    installing: Option<(Entity<ContentDialog>, Subscription)>,
     binding: Option<(Entity<WheelDialog>, Subscription)>,
     /// The pointer went down on the title bar; moving it now moves the
     /// window.
     moving: bool,
     /// Whether the Host section is shown.
     hosting: bool,
+    /// Files from outside are being dragged over the window.
+    dragging_files: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -250,6 +258,81 @@ impl Shell {
         self.getting.as_ref().map(|(dialog, _)| dialog)
     }
 
+    /// The dialog installing content from disk, while it is open.
+    pub fn installing(&self) -> Option<&Entity<ContentDialog>> {
+        self.installing.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    /// The Content section's screen, once content has been read.
+    pub fn content_screen(&self) -> Option<&Entity<ContentScreen>> {
+        match &self.stage {
+            Stage::Ready { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Installs what the game can use from an archive or folder, as dropping it
+    /// on the window does. `None` asks for one.
+    pub fn install(
+        &mut self,
+        source: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Stage::Ready { game, .. } = &self.stage else {
+            return;
+        };
+        if self.picker.is_some() || self.getting.is_some() || self.binding.is_some() {
+            return;
+        }
+        if let Some((dialog, _)) = &self.installing {
+            if let Some(source) = source {
+                dialog.update(cx, |dialog, cx| dialog.accept(source, cx));
+            }
+            return;
+        }
+        let game = game.clone();
+        let dialog = cx.new(|cx| ContentDialog::local(game, source, window, cx));
+        let closed = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &ContentEvent, window, cx| {
+                this.installing = None;
+                if let ContentEvent::Show(tab, id) = event
+                    && let Stage::Ready { content, .. } = &this.stage
+                {
+                    this.section = CONTENT;
+                    this.tabs[CONTENT] = *tab as usize;
+                    content.update(cx, |content, cx| content.select(*tab, id, window, cx));
+                }
+                cx.notify();
+            },
+        );
+        self.installing = Some((dialog, closed));
+        cx.notify();
+    }
+
+    /// Asks for an archive and installs what is in it.
+    fn install_from_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Install".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await
+                && let Some(source) = paths.into_iter().next()
+            {
+                this.update_in(cx, |this, window, cx| {
+                    this.install(Some(source), window, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Whether the dialog that binds a wheel is open.
     pub fn is_binding(&self) -> bool {
         self.binding.is_some()
@@ -272,9 +355,11 @@ impl Shell {
             tabs: [0; SECTIONS.len()],
             picker: None,
             getting: None,
+            installing: None,
             binding: None,
             moving: false,
             hosting: false,
+            dragging_files: false,
             _subscriptions: Vec::new(),
         }
     }
@@ -295,6 +380,7 @@ impl Shell {
         };
         let game = cx.new(|_| game);
         let drive = cx.new(|cx| DriveScreen::new(game.clone(), window, cx));
+        let content = cx.new(|cx| ContentScreen::new(game.clone(), window, cx));
         let prefs = Prefs::load(sources.prefs);
         self.hosting = prefs.hosting();
         let settings =
@@ -320,6 +406,15 @@ impl Shell {
                     DriveEvent::ChooseTrack => Choosing::Track,
                 };
                 this.choose(choosing, window, cx);
+            }),
+            cx.subscribe(&content, |this, _, event: &ContentScreenEvent, cx| {
+                match event {
+                    ContentScreenEvent::Drive => {
+                        this.section = DRIVE;
+                        this.tabs[DRIVE] = 0;
+                    }
+                }
+                cx.notify();
             }),
             cx.subscribe_in(&settings, window, {
                 let game = game.clone();
@@ -359,6 +454,7 @@ impl Shell {
         self.stage = Stage::Ready {
             game,
             drive,
+            content,
             online,
             host,
             settings,
@@ -605,10 +701,10 @@ impl Shell {
         if tabs.is_empty() {
             return None;
         }
-        let (library, online) = match &self.stage {
-            Stage::Ready { game, online, .. } => {
-                (Some(game.read(cx).library.clone()), Some(online.read(cx)))
-            }
+        let (content, online) = match &self.stage {
+            Stage::Ready {
+                content, online, ..
+            } => (Some(content.read(cx)), Some(online.read(cx))),
             _ => (None, None),
         };
         let section = self.section;
@@ -626,12 +722,7 @@ impl Shell {
                     let active = index == self.tabs[section];
                     // Tabs over installed content show how much there is.
                     let count = match section {
-                        CONTENT => library.as_ref().and_then(|library| match *name {
-                            "Cars" => Some(library.cars.len()),
-                            "Tracks" => Some(library.tracks.len()),
-                            "Weather" => Some(library.weather.len()),
-                            _ => None,
-                        }),
+                        CONTENT => content.map(|content| content.count(ContentTab::ALL[index], cx)),
                         // So are the servers in each list.
                         ONLINE => online.and_then(|online| online.count(Tab::ALL[index])),
                         _ => None,
@@ -649,8 +740,14 @@ impl Shell {
                         .px(px(12.))
                         .mr(px(6.))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.tabs[section] = index;
+                            if section == CONTENT
+                                && let Some(&tab) = ContentTab::ALL.get(index)
+                                && let Some(content) = this.content_screen()
+                            {
+                                content.update(cx, |content, cx| content.set_tab(tab, window, cx));
+                            }
                             if section == ONLINE
                                 && let Some(online) = this.online()
                             {
@@ -680,7 +777,14 @@ impl Shell {
                             )
                         })
                         .test_support()
-                })),
+                }))
+                .when(section == CONTENT, |bar| {
+                    bar.child(div().flex_1()).child(
+                        button("install-from-file", "Install from file…").on_click(
+                            cx.listener(|this, _, window, cx| this.install_from_file(window, cx)),
+                        ),
+                    )
+                }),
         )
     }
 
@@ -698,6 +802,7 @@ impl Shell {
             ),
             Stage::Ready {
                 drive,
+                content,
                 online,
                 host,
                 settings,
@@ -707,6 +812,8 @@ impl Shell {
                 let tab = tabs.get(self.tabs[self.section]).copied();
                 if self.section == DRIVE && self.tabs[DRIVE] == 0 {
                     drive.clone().into_any_element()
+                } else if self.section == CONTENT {
+                    content.clone().into_any_element()
                 } else if self.on_servers() {
                     online.clone().into_any_element()
                 } else if self.section == HOST && self.hosting {
@@ -858,8 +965,18 @@ impl Render for Shell {
     // gpui-kit's root view puts this inside the window frame: a border with
     // resize handles, drawn where the system draws none.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A drag that left the window, or ended, is over.
+        if !cx.has_active_drag() {
+            self.dragging_files = false;
+        }
         div()
             .relative()
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
+                if !this.dragging_files {
+                    this.dragging_files = true;
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -882,9 +999,59 @@ impl Render for Shell {
             .children(self.tab_bar(cx))
             .child(div().flex_1().min_h_0().child(self.content()))
             .child(self.session_bar(cx))
+            .when(matches!(self.stage, Stage::Ready { .. }), |root| {
+                root.child(self.drop_target(cx))
+            })
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
+            .children(self.installing.as_ref().map(|(dialog, _)| dialog.clone()))
             .children(self.getting.as_ref().map(|(dialog, _)| dialog.clone()))
             .children(self.binding.as_ref().map(|(dialog, _)| dialog.clone()))
+    }
+}
+
+impl Shell {
+    /// Lies over the whole window, out of sight until files are dragged over
+    /// it, and installs what is dropped. Dialogs drawn
+    /// above it take their own drops.
+    fn drop_target(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.dragging_files
+            && self.picker.is_none()
+            && self.getting.is_none()
+            && self.installing.is_none()
+            && self.binding.is_none();
+        div()
+            .id("drop-target")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                this.dragging_files = false;
+                if let Some(source) = dropped.paths().first() {
+                    this.install(Some(source.clone()), window, cx);
+                }
+            }))
+            .when(shown, |target| {
+                target.bg(alpha(0x000000, 0.6)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(56.))
+                        .py(px(40.))
+                        .bg(rgb(color::SURFACE))
+                        .border_2()
+                        .border_dashed()
+                        .border_color(rgb(color::ACCENT))
+                        .rounded(RADIUS)
+                        .child(display("Drop to install", 26.))
+                        .child(muted("Cars, tracks, apps and PP filters from a zip, a 7z, a folder or an .ini")),
+                )
+            })
     }
 }
 

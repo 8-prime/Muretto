@@ -780,6 +780,8 @@ impl OnlineScreen {
                         Ok(more) => {
                             added.cars.extend(more.cars);
                             added.tracks.extend(more.tracks);
+                            added.apps.extend(more.apps);
+                            added.filters.extend(more.filters);
                             added.kept.extend(more.kept);
                         }
                         Err(Error::Cancelled) => return Err(Error::Cancelled),

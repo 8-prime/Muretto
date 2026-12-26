@@ -2,8 +2,10 @@
 //! where the game lives, what content is installed, and how to start a session.
 
 pub mod awake;
+pub mod collection;
 pub mod content;
 pub mod country;
+pub mod extras;
 pub mod group;
 pub mod host;
 pub mod ini;
@@ -42,6 +44,9 @@ pub enum Error {
     Network(String),
     #[error("{0}")]
     Archive(String),
+    /// A car or track could not be switched on, off or removed.
+    #[error("{0}")]
+    Content(String),
     #[error("Cancelled")]
     Cancelled,
 }
