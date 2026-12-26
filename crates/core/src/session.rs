@@ -2,7 +2,7 @@
 //! into the `race.ini` and `assists.ini` the game reads on start.
 
 use crate::{
-    content::{Car, Library, road_temperature},
+    content::{Car, Library, Track, road_temperature},
     ini::Ini,
 };
 
@@ -380,6 +380,29 @@ impl SessionConfig {
         })
     }
 
+    /// Switches to `car` in its first skin.
+    pub fn set_car(&mut self, car: &Car) {
+        self.car_id = car.id.clone();
+        self.skin_id = car.skins.first().map(|s| s.id.clone()).unwrap_or_default();
+    }
+
+    /// Switches to `track` in its first layout.
+    pub fn set_track(&mut self, track: &Track) {
+        self.track_id = track.id.clone();
+        self.layout_id = track.layouts[0].id.clone();
+    }
+
+    /// Brings values that depend on others back into range.
+    pub fn fit(&mut self, library: &Library) {
+        let max_opponents = self.max_opponents(library);
+        self.laps = self.laps.clamp(1, 999);
+        self.opponents = self.opponents.min(max_opponents);
+        if self.mode.has_opponents() && max_opponents > 0 {
+            self.opponents = self.opponents.max(1);
+        }
+        self.start_position = self.start_position.clamp(1, self.opponents + 1);
+    }
+
     /// Opponents actually on track: none outside multi-car modes, and never
     /// more than the track has pit boxes for.
     pub fn opponent_count(&self, library: &Library) -> u32 {
@@ -667,7 +690,7 @@ fn plural(count: u32, noun: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content::{CarSpecs, Origin, Skin, Track, TrackLayout, Weather};
+    use crate::content::{CarSpecs, Origin, Skin, TrackLayout, Weather};
     use std::path::PathBuf;
 
     fn car(id: &str, tags: &[&str], skins: &[&str]) -> Car {

@@ -1,6 +1,7 @@
 //! Muretto: a launcher and content manager for Assetto Corsa.
 
 pub mod assets;
+pub mod cli;
 pub mod game;
 pub mod icon;
 pub mod job;

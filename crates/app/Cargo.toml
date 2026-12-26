@@ -15,6 +15,10 @@ gpui-kit.workspace = true
 dirs.workspace = true
 # The version gpui decodes with, for the window icon.
 image = { version = "0.25", default-features = false, features = ["png"] }
+clap = { version = "4.6", features = ["derive", "string"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

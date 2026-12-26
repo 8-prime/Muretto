@@ -1,10 +1,18 @@
 // Release builds on Windows open no console window beside the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use gpui_kit::prelude::*;
-use muretto::{assets::Assets, shell::Shell};
+use std::process::ExitCode;
 
-fn main() {
+use clap::Parser as _;
+use gpui_kit::prelude::*;
+use muretto::{assets::Assets, cli, shell::Shell};
+
+fn main() -> ExitCode {
+    #[cfg(windows)]
+    cli::attach_console();
+    if let Some(command) = cli::Cli::parse().command {
+        return cli::run(command);
+    }
     #[cfg(target_os = "linux")]
     muretto::icon::install_desktop_entry();
     gpui_kit::application().with_assets(Assets).run(|cx| {
@@ -23,4 +31,5 @@ fn main() {
         cx.activate(true);
     });
     muretto_core::awake::outlast_games();
+    ExitCode::SUCCESS
 }
