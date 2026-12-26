@@ -1665,3 +1665,325 @@ fn a_host_is_added_given_a_preset_and_runs_it_after_its_content_goes_up(cx: &mut
     })
     .unwrap();
 }
+
+const CONTENT: (&str, usize) = ("section", 1);
+
+/// Files dragged in from the desktop and let go over the middle of the
+/// window, as the system hands them over.
+fn drop_files(window: &mut gpui_kit::Window, paths: Vec<PathBuf>, cx: &mut gpui_kit::App) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput, point};
+    let position = point(px(720.), px(450.));
+    window.dispatch_event(
+        PlatformInput::FileDrop(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(paths.into()),
+        }),
+        cx,
+    );
+    window.render_frame(cx);
+    window.dispatch_event(
+        PlatformInput::FileDrop(FileDropEvent::Submit { position }),
+        cx,
+    );
+}
+
+/// The folder name of the car or track open in the Content section.
+fn shown_in_content(shell: &Entity<Shell>, cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| {
+        let screen = shell.read(cx).content_screen().unwrap().clone();
+        screen.read(cx).selected().map(str::to_owned)
+    })
+}
+
+#[gpui_kit::test]
+fn an_archive_dropped_on_the_window_installs_its_car(cx: &mut TestAppContext) {
+    let root = game_folder("drop");
+    let archive = root.parent().unwrap().join("Delta Pack v2.zip");
+    std::fs::write(
+        &archive,
+        zip_bytes(&[
+            (
+                "Delta Pack v2/content/cars/delta_rally/ui/ui_car.json",
+                r#"{"name": "Delta Rally", "brand": "Works", "class": "race", "author": "someone"}"#,
+            ),
+            ("Delta Pack v2/content/cars/delta_rally/data.acd", "acd"),
+            ("Delta Pack v2/content/cars/delta_rally/skins/green/ui_skin.json", "{}"),
+            ("Delta Pack v2/readme.txt", "thanks"),
+        ]),
+    )
+    .unwrap();
+    let (window, game, shell) = open(cx, &root);
+
+    // Dropped while driving, not only in the Content section.
+    act(cx, window, |window, cx| {
+        drop_files(window, vec![archive.clone()], cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            shell.read(cx).installing().is_some(),
+            "the dialog shows the install"
+        );
+        assert!(game.read(cx).library.car("delta_rally").is_some());
+    });
+    assert!(root.join("content/cars/delta_rally/data.acd").is_file());
+    assert!(!root.join("content/cars/readme.txt").exists());
+
+    act(cx, window, |window, cx| window.click("content-show", cx));
+    cx.update(|cx| assert!(shell.read(cx).installing().is_none()));
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("delta_rally"));
+
+    // Driving it from there makes it the session's car.
+    act(cx, window, |window, cx| window.click("content-drive", cx));
+    cx.update(|cx| {
+        let session = game.read(cx).session();
+        assert_eq!(session.car_id, "delta_rally");
+        assert_eq!(session.skin_id, "green");
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("change-car").is_some(), "back on Drive");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_dropped_file_that_holds_no_content_is_explained(cx: &mut TestAppContext) {
+    let root = game_folder("drop-wrong");
+    let archive = root.parent().unwrap().join("notes.zip");
+    std::fs::write(&archive, zip_bytes(&[("notes/readme.txt", "hi")])).unwrap();
+    let (window, _, shell) = open(cx, &root);
+    act(cx, window, |window, cx| window.click(CONTENT, cx));
+    act(cx, window, |window, cx| {
+        drop_files(window, vec![archive], cx)
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // It waits for another try.
+        assert!(window.try_find("content-choose-file").is_some());
+    })
+    .unwrap();
+    act(cx, window, |window, cx| window.press("escape", cx));
+    cx.update(|cx| assert!(shell.read(cx).installing().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_mod_car_is_disabled_enabled_and_removed(cx: &mut TestAppContext) {
+    let root = game_folder("collection");
+    let (window, game, shell) = open(cx, &root);
+    act(cx, window, |window, cx| window.click(CONTENT, cx));
+    // The list opens on the first car, which the session uses.
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("alpha_gt3"));
+
+    act(cx, window, |window, cx| window.click("content-disable", cx));
+    cx.run_until_parked();
+    assert!(root.join("content/cars-off/alpha_gt3").is_dir());
+    cx.update(|cx| {
+        let game = game.read(cx);
+        assert!(game.library.car("alpha_gt3").is_none());
+        // The session moved to a car the game can still see.
+        assert_ne!(game.session().car_id, "alpha_gt3");
+    });
+    // Still listed, and still chosen, so it can be switched back on.
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("alpha_gt3"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("content-drive").is_none());
+    })
+    .unwrap();
+    act(cx, window, |window, cx| window.click("content-enable", cx));
+    cx.run_until_parked();
+    assert!(root.join("content/cars/alpha_gt3").is_dir());
+    cx.update(|cx| assert!(game.read(cx).library.car("alpha_gt3").is_some()));
+
+    // Removing asks first.
+    act(cx, window, |window, cx| window.click("content-remove", cx));
+    assert!(root.join("content/cars/alpha_gt3").is_dir());
+    act(cx, window, |window, cx| {
+        window.click("content-remove-confirm", cx)
+    });
+    cx.run_until_parked();
+    assert!(!root.join("content/cars/alpha_gt3").exists());
+    cx.update(|cx| assert!(game.read(cx).library.car("alpha_gt3").is_none()));
+    assert_ne!(shown_in_content(&shell, cx).as_deref(), Some("alpha_gt3"));
+}
+
+#[gpui_kit::test]
+fn tracks_are_filtered_and_a_layout_is_driven(cx: &mut TestAppContext) {
+    let root = game_folder("content-tracks");
+    let (window, game, shell) = open(cx, &root);
+    act(cx, window, |window, cx| window.click(CONTENT, cx));
+    act(cx, window, |window, cx| window.click(("tab", 1usize), cx));
+    act(cx, window, |window, cx| window.click("content-search", cx));
+    act(cx, window, |window, cx| window.input("ring", cx));
+    act(cx, window, |window, cx| {
+        window.click(("content-row", 0usize), cx)
+    });
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("ring"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("content-row", 1usize)).is_none(),
+            "only Ring matches"
+        );
+    })
+    .unwrap();
+
+    for _ in "ring".chars() {
+        act(cx, window, |window, cx| window.press("backspace", cx));
+    }
+    act(cx, window, |window, cx| window.input("park", cx));
+    act(cx, window, |window, cx| {
+        window.click(("content-row", 0usize), cx)
+    });
+    // Park's second layout.
+    act(cx, window, |window, cx| {
+        window.click(("content-layout", 1usize), cx)
+    });
+    act(cx, window, |window, cx| window.click("content-drive", cx));
+    cx.update(|cx| {
+        let session = game.read(cx).session();
+        assert_eq!(session.track_id, "park");
+        assert_eq!(session.layout_id.as_deref(), Some("short"));
+    });
+}
+
+/// Opens a Content tab and picks the only item matching `search`.
+fn pick_in_content(cx: &mut TestAppContext, window: AnyWindowHandle, tab: usize, search: &str) {
+    act(cx, window, |window, cx| window.click(("tab", tab), cx));
+    act(cx, window, |window, cx| window.click("content-search", cx));
+    act(cx, window, |window, cx| window.input(search, cx));
+    act(cx, window, |window, cx| {
+        window.click(("content-row", 0usize), cx)
+    });
+}
+
+#[gpui_kit::test]
+fn a_filter_an_app_and_a_weather_are_put_to_use_from_content(cx: &mut TestAppContext) {
+    let root = game_folder("content-extras");
+    let write = |path: &str, contents: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "system/cfg/ppfilters/default.ini",
+        "[TONEMAPPING]\nFUNCTION=1\n",
+    );
+    write("system/cfg/ppfilters/Moody.ini", "[COLOR]\nSATURATION=80\n");
+    write("system/cfg/ppfilters/Sharp.ini", "[SHARPEN]\nAMOUNT=2\n");
+    write("apps/python/gMeter/gMeter.py", "");
+    write(
+        "content/weather/9_storm/weather.ini",
+        "[LAUNCHER]\nNAME=Storm\nTEMPERATURE_COEFF=-1\n",
+    );
+    let (window, game, shell) = open(cx, &root);
+    act(cx, window, |window, cx| window.click(CONTENT, cx));
+
+    pick_in_content(cx, window, 5, "moody");
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("Moody"));
+    act(cx, window, |window, cx| {
+        window.click("content-use-filter", cx)
+    });
+    assert!(cfg_file(&root, "video.ini").contains("FILTER=Moody"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("content-use-filter").is_none());
+        assert!(
+            window.try_find("content-remove").is_none(),
+            "the filter in use stays"
+        );
+    })
+    .unwrap();
+
+    // A filter that is not in use goes for good.
+    for _ in "moody".chars() {
+        act(cx, window, |window, cx| window.press("backspace", cx));
+    }
+    act(cx, window, |window, cx| window.input("sharp", cx));
+    act(cx, window, |window, cx| {
+        window.click(("content-row", 0usize), cx)
+    });
+    act(cx, window, |window, cx| window.click("content-remove", cx));
+    act(cx, window, |window, cx| {
+        window.click("content-remove-confirm", cx)
+    });
+    cx.run_until_parked();
+    assert!(!root.join("system/cfg/ppfilters/Sharp.ini").exists());
+    assert!(root.join("system/cfg/ppfilters/Moody.ini").exists());
+
+    pick_in_content(cx, window, 4, "gmeter");
+    act(cx, window, |window, cx| {
+        window.click("content-app-switch", cx)
+    });
+    let python = cfg_file(&root, "python.ini");
+    assert!(
+        python.contains("[GMETER]") && python.contains("ACTIVE=1"),
+        "{python}"
+    );
+
+    pick_in_content(cx, window, 3, "storm");
+    act(cx, window, |window, cx| {
+        window.click("content-use-weather", cx)
+    });
+    cx.update(|cx| assert_eq!(game.read(cx).session().weather_id, "9_storm"));
+}
+
+#[gpui_kit::test]
+fn an_app_and_a_filter_dropped_on_the_window_are_installed_and_shown(cx: &mut TestAppContext) {
+    let root = game_folder("drop-extras");
+    let archive = root.parent().unwrap().join("Delta HUD.zip");
+    std::fs::write(
+        &archive,
+        zip_bytes(&[
+            ("Delta HUD/apps/python/DeltaHud/DeltaHud.py", "import ac"),
+            ("Delta HUD/apps/python/DeltaHud/icon.png", "png"),
+        ]),
+    )
+    .unwrap();
+    let filter = root.parent().unwrap().join("Crisp.ini");
+    std::fs::write(&filter, "[YEBIS]\nENABLED=1\n[TONEMAPPING]\nFUNCTION=1\n").unwrap();
+    let (window, _, shell) = open(cx, &root);
+
+    act(cx, window, |window, cx| {
+        drop_files(window, vec![archive.clone()], cx)
+    });
+    cx.run_until_parked();
+    assert!(root.join("apps/python/DeltaHud/DeltaHud.py").is_file());
+    act(cx, window, |window, cx| window.click("content-show", cx));
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("DeltaHud"));
+    // Installed apps start off, as the game has them.
+    act(cx, window, |window, cx| {
+        window.click("content-app-switch", cx)
+    });
+    assert!(cfg_file(&root, "python.ini").contains("[DELTAHUD]"));
+
+    act(cx, window, |window, cx| {
+        drop_files(window, vec![filter.clone()], cx)
+    });
+    cx.run_until_parked();
+    assert!(root.join("system/cfg/ppfilters/Crisp.ini").is_file());
+    act(cx, window, |window, cx| window.click("content-show", cx));
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("Crisp"));
+    act(cx, window, |window, cx| {
+        window.click("content-use-filter", cx)
+    });
+    assert!(cfg_file(&root, "video.ini").contains("FILTER=Crisp"));
+
+    // Removing the app, still chosen on its tab, takes Muretto's record
+    // of it too.
+    act(cx, window, |window, cx| window.click(("tab", 4usize), cx));
+    assert_eq!(shown_in_content(&shell, cx).as_deref(), Some("DeltaHud"));
+    act(cx, window, |window, cx| window.click("content-remove", cx));
+    act(cx, window, |window, cx| {
+        window.click("content-remove-confirm", cx)
+    });
+    cx.run_until_parked();
+    assert!(!root.join("apps/python/DeltaHud").exists());
+    assert!(
+        !root
+            .join(".muretto/packages/python-app-DeltaHud.json")
+            .exists()
+    );
+}

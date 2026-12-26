@@ -1,3 +1,4 @@
+pub mod content;
 pub mod drive;
 pub mod facet_picker;
 pub mod friends;

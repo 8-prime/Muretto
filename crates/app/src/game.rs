@@ -81,8 +81,26 @@ impl Game {
     /// Takes a fresh reading of the game's content, after cars or tracks
     /// were added.
     pub fn set_library(&mut self, library: Library, cx: &mut Context<Self>) {
+        // A car, track or weather switched off or removed cannot stay in
+        // the session.
+        let fallback = SessionConfig::first_run(&library);
+        let session = &mut self.session;
+        if let Some(fallback) = fallback {
+            if library.car(&session.car_id).is_none_or(|car| !car.owned) {
+                session.car_id = fallback.car_id;
+                session.skin_id = fallback.skin_id;
+            }
+            if library
+                .track(&session.track_id)
+                .is_none_or(|track| !track.owned)
+            {
+                session.track_id = fallback.track_id;
+                session.layout_id = fallback.layout_id;
+            }
+        }
         self.library = Arc::new(library);
         self.installed_revision += 1;
+        self.fit();
         cx.notify();
     }
 
@@ -136,6 +154,13 @@ impl Game {
     /// Changes the session, then brings dependent values back into range.
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut SessionConfig)) {
         change(&mut self.session);
+        self.fit();
+        self.launch = Launch::Idle;
+        cx.notify();
+    }
+
+    /// Brings values that depend on others back into range.
+    fn fit(&mut self) {
         let max_opponents = self.session.max_opponents(&self.library);
         let session = &mut self.session;
         session.laps = session.laps.clamp(1, 999);
@@ -144,8 +169,6 @@ impl Game {
             session.opponents = session.opponents.max(1);
         }
         session.start_position = session.start_position.clamp(1, session.opponents + 1);
-        self.launch = Launch::Idle;
-        cx.notify();
     }
 
     pub fn set_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
