@@ -126,8 +126,13 @@ file…* takes the same archive from disk.
 
 Chosen, the renderer's DLL lies beside `acs.exe` as `dinput8.dll`. Before
 every start Muretto tells it the session's track, layout, car and skin
-through `ACVK_*` variables (`vk_renderer::environment`), online too. A
-variable that is already set is left alone.
+through `ACVK_*` variables (`vk_renderer::environment`). A variable that is
+already set is left alone.
+
+On a server the game draws, with the patch, whatever is chosen: the game's
+files name only the player's own car there, so the renderer would leave the
+other drivers out of the picture. A build that can see them says
+`"online": true` in its `acvk/package.json`, and is then used online too.
 
 ## What Muretto writes into the game folder
 

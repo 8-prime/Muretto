@@ -338,7 +338,12 @@ impl RendererPage {
                                 .test_support(),
                         ),
                 )
-                .child(muted(explained)),
+                .child(muted(explained))
+                .when(vulkan && !renderer.is_some_and(|r| r.online), |choice| {
+                    choice.child(muted(
+                        "On a server the game still draws its own picture, because this build does not see the other drivers there.",
+                    ))
+                }),
         )
     }
 

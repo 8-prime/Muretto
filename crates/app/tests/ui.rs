@@ -640,6 +640,7 @@ fn the_latest_vulkan_renderer_is_installed_and_switched_from_settings(cx: &mut T
             version: version.to_owned(),
             chosen,
             needs_patch: true,
+            online: false,
         })
     };
     assert_eq!(renderer(cx), None);

@@ -48,6 +48,19 @@ pub struct Installed {
     pub chosen: bool,
     /// It works only with Custom Shaders Patch running.
     pub needs_patch: bool,
+    /// It sees the other drivers on a server.
+    pub online: bool,
+}
+
+/// What draws a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Draws {
+    /// The game itself, with Custom Shaders Patch if that is installed.
+    Game,
+    /// The renderer, which Custom Shaders Patch tells where everything is.
+    VulkanOverPatch,
+    /// The renderer alone, with Custom Shaders Patch left out.
+    Vulkan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,25 +136,44 @@ fn parse_releases(text: &str) -> Result<Vec<Release>> {
 /// The renderer in this game folder, if it was installed by Muretto.
 pub fn installed(install: &Install) -> Option<Installed> {
     let receipt = Receipt::load(&install.root, ID)?;
+    let package = package(install);
     install.root.join(HOOK).is_file().then(|| Installed {
         version: receipt.version,
         chosen: chosen(install),
-        needs_patch: needs_patch(install),
+        needs_patch: needs_patch(&package),
+        online: sees_servers(&package),
     })
 }
 
-/// What `package.json` says; builds from before it did all need the patch.
-fn needs_patch(install: &Install) -> bool {
-    let package: Option<Value> = std::fs::read(install.root.join(PACKAGE))
+/// What `package.json` says about a build.
+fn package(install: &Install) -> Value {
+    std::fs::read(install.root.join(PACKAGE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    package.is_none_or(|package| package["needs_csp"] != false)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
-/// Whether the game is to start without Custom Shaders Patch, because the
-/// renderer does its work.
-pub fn replaces_patch(install: &Install) -> bool {
-    chosen(install) && !needs_patch(install)
+/// Builds from before the package said so all need the patch.
+fn needs_patch(package: &Value) -> bool {
+    package["needs_csp"] != false
+}
+
+/// The game's files name only the player's own car on a server, so builds
+/// that do not say otherwise leave everyone else out of the picture.
+fn sees_servers(package: &Value) -> bool {
+    package["online"] == true
+}
+
+/// What draws the next session, which is on a server if `online`.
+pub fn draws(install: &Install, online: bool) -> Draws {
+    let package = package(install);
+    if !chosen(install) || online && !sees_servers(&package) {
+        Draws::Game
+    } else if needs_patch(&package) {
+        Draws::VulkanOverPatch
+    } else {
+        Draws::Vulkan
+    }
 }
 
 /// Whether the game draws with the renderer when started.
@@ -245,7 +277,7 @@ pub fn is_blocked(install: &Install) -> bool {
 /// Has the game draw with the renderer from its next start on.
 pub fn choose(install: &Install) -> Result<()> {
     let target = install.root.join(LOADER);
-    if needs_patch(install) && csp::installed(install).is_none() {
+    if needs_patch(&package(install)) && csp::installed(install).is_none() {
         return Err(Error::Launch(
             "This build of the Vulkan renderer needs Custom Shaders Patch, which tells it where the cars and the camera are. Install the patch first."
                 .to_owned(),
@@ -406,6 +438,7 @@ mod tests {
             version: version.to_owned(),
             chosen,
             needs_patch: true,
+            online: false,
         };
 
         assert_eq!(put("v1"), state("v1", true));
@@ -436,7 +469,7 @@ mod tests {
         let first = install_from_file(&install, &archive, &Progress::new()).unwrap();
         assert!(!first.chosen);
         assert!(matches!(choose(&install), Err(Error::Launch(m)) if m.contains("needs Custom")));
-        assert!(!replaces_patch(&install));
+        assert_eq!(draws(&install, false), Draws::Game);
 
         with_patch(&install);
         let loader = install.root.join(LOADER);
@@ -457,13 +490,22 @@ mod tests {
         build_with(&archive, package, "MZ acvk-hook");
         let first = install_from_file(&install, &archive, &Progress::new()).unwrap();
         assert!(first.chosen && !first.needs_patch);
-        assert!(replaces_patch(&install));
+        assert_eq!(draws(&install, false), Draws::Vulkan);
+        assert!(!first.online);
+        assert_eq!(draws(&install, true), Draws::Game);
+
+        let package = r#"{"interface": 1, "version": "v3", "needs_csp": false, "online": true}"#;
+        build_with(&archive, package, "MZ acvk-hook");
+        let next = install_from_file(&install, &archive, &Progress::new()).unwrap();
+        assert!(next.online);
+        assert_eq!(draws(&install, true), Draws::Vulkan);
 
         with_patch(&install);
         csp::set_loading(&install, false).unwrap();
         assert!(!install.root.join("dwrite.dll").exists());
         unchoose(&install).unwrap();
-        assert!(install.root.join("dwrite.dll").exists() && !replaces_patch(&install));
+        assert!(install.root.join("dwrite.dll").exists());
+        assert_eq!(draws(&install, false), Draws::Game);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -11,7 +11,10 @@ use crate::{
     Error, Install, Library, Result, SessionConfig, awake, input,
     install::{Runtime, STEAM_APP_ID},
     io_err,
-    packages::{csp, vk_renderer},
+    packages::{
+        csp,
+        vk_renderer::{self, Draws},
+    },
     settings::binding,
 };
 
@@ -19,7 +22,7 @@ use crate::{
 /// folder, creating the folder from the game's defaults if the game has never
 /// been started.
 pub fn write_session(install: &Install, library: &Library, config: &SessionConfig) -> Result<()> {
-    prepare(install)?;
+    prepare(install, vk_renderer::draws(install, false))?;
     let cfg = install.cfg_dir();
     write(&cfg.join("race.ini"), &config.race_ini(library).to_string())?;
     write(
@@ -30,7 +33,7 @@ pub fn write_session(install: &Install, library: &Library, config: &SessionConfi
 
 /// Readies the user's folder for a start, as the stock launcher would: the
 /// default settings, the logs folder, and under Proton what the patch needs.
-fn prepare(install: &Install) -> Result<()> {
+fn prepare(install: &Install, draws: Draws) -> Result<()> {
     seed_defaults(&install.root.join("cfg"), &install.cfg_dir())?;
     // Without it the game keeps no log, and the patch's crash reporter
     // crashes while writing its report, so a failed start leaves no trace.
@@ -38,7 +41,7 @@ fn prepare(install: &Install) -> Result<()> {
     std::fs::create_dir_all(&logs).map_err(io_err(&logs))?;
     if matches!(install.runtime, Runtime::Proton { .. })
         && install.root.join("dwrite.dll").is_file()
-        && !vk_renderer::replaces_patch(install)
+        && draws != Draws::Vulkan
     {
         csp::provide_fonts(install)?;
     }
@@ -70,7 +73,7 @@ pub(crate) fn write(path: &Path, contents: &str) -> Result<()> {
 
 /// The command that starts the simulator with whatever session is currently
 /// written. Steam must be running: the game checks ownership through it.
-pub fn command(install: &Install) -> Result<Command> {
+fn command(install: &Install, draws: Draws) -> Result<Command> {
     let executable = install.executable();
     if !executable.is_file() {
         return Err(Error::Launch(format!(
@@ -83,8 +86,8 @@ pub fn command(install: &Install) -> Result<Command> {
         Runtime::Proton { .. } => {
             let mut command = proton(install, "run")?;
             command.arg(&executable);
-            if let Some(overrides) = dll_overrides(install, std::env::var("WINEDLLOVERRIDES").ok())
-            {
+            let existing = std::env::var("WINEDLLOVERRIDES").ok();
+            if let Some(overrides) = dll_overrides(install, draws, existing) {
                 command.env("WINEDLLOVERRIDES", overrides);
             }
             command
@@ -97,10 +100,12 @@ pub fn command(install: &Install) -> Result<Command> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (name, value) in vk_renderer::environment(install) {
-        // What the player set for trying things out counts.
-        if std::env::var_os(name).is_none() {
-            command.env(name, value);
+    if draws != Draws::Game {
+        for (name, value) in vk_renderer::environment(install) {
+            // What the player set for trying things out counts.
+            if std::env::var_os(name).is_none() {
+                command.env(name, value);
+            }
         }
     }
     Ok(command)
@@ -172,7 +177,7 @@ fn steam_process(pid: &str) -> bool {
 /// `d3dcompiler_47.dll`, and Muretto's fix for it under
 /// Proton is a `dbghelp.dll` there too (see [`csp::apply_proton_fix`]): tell
 /// Wine to use the game's copies, keeping any overrides the player already set.
-fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> {
+fn dll_overrides(install: &Install, draws: Draws, existing: Option<String>) -> Option<String> {
     let with_ours = |ours: Vec<&str>| {
         let ours = ours.join(";");
         match existing.filter(|value| !value.is_empty()) {
@@ -180,7 +185,7 @@ fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> 
             None => ours,
         }
     };
-    if vk_renderer::replaces_patch(install) {
+    if draws == Draws::Vulkan {
         // Either the patch or the renderer: what serves the patch stays out.
         return Some(with_ours(vec!["dwrite=b", "dinput8=n,b"]));
     }
@@ -198,8 +203,11 @@ fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> 
     if shim.is_some_and(|bytes| csp::is_shim(&bytes)) {
         ours.push("dbghelp=n,b");
     }
-    if vk_renderer::chosen(install) {
+    if draws == Draws::VulkanOverPatch {
         ours.push("dinput8=n,b");
+    } else if vk_renderer::chosen(install) {
+        // Chosen, but not for this session.
+        ours.push("dinput8=b");
     }
     (!ours.is_empty()).then(|| with_ours(ours))
 }
@@ -214,16 +222,17 @@ pub fn join(
 ) -> Result<Child> {
     require_steam(install)?;
     let track = race_ini.get("RACE", "TRACK").unwrap_or_default();
-    if track.starts_with("csp/") && vk_renderer::replaces_patch(install) {
+    let draws = vk_renderer::draws(install, true);
+    if track.starts_with("csp/") && draws == Draws::Vulkan {
         return Err(Error::Launch(
             "This server needs Custom Shaders Patch, which does not run with the Vulkan renderer. Choose Assetto Corsa under Settings › Vulkan renderer to join."
                 .to_owned(),
         ));
     }
-    prepare(install)?;
+    prepare(install, draws)?;
     let cfg = install.cfg_dir();
     write(&cfg.join("race.ini"), &race_ini.to_string())?;
-    run(install, input)
+    run(install, draws, input)
 }
 
 /// Writes the session and starts the game.
@@ -235,14 +244,14 @@ pub fn start(
 ) -> Result<Child> {
     require_steam(install)?;
     write_session(install, library, config)?;
-    run(install, input)
+    run(install, vk_renderer::draws(install, false), input)
 }
 
 /// Starts the game with what is written, and keeps the screen on while it
 /// runs. Takes a second or so when a wheel has to be found first.
-fn run(install: &Install, input: &dyn input::Source) -> Result<Child> {
-    csp::set_loading(install, !vk_renderer::replaces_patch(install))?;
-    let mut command = command(install)?;
+fn run(install: &Install, draws: Draws, input: &dyn input::Source) -> Result<Child> {
+    csp::set_loading(install, draws != Draws::Vulkan)?;
+    let mut command = command(install, draws)?;
     // Not knowing what is plugged in is no reason not to drive: the
     // bindings are then left as they were.
     let _ = binding::follow_devices(install, input);
@@ -336,12 +345,14 @@ mod tests {
         let mut install = Install::at(root.clone(), Some(dir.join("steam")));
 
         // No prefix yet: explain instead of failing obscurely.
-        assert!(matches!(command(&install), Err(Error::Launch(m)) if m.contains("Proton prefix")));
+        assert!(
+            matches!(command(&install, Draws::Game), Err(Error::Launch(m)) if m.contains("Proton prefix"))
+        );
 
         if let Runtime::Proton { proton: slot, .. } = &mut install.runtime {
             *slot = Some(proton.clone());
         }
-        let command = command(&install).unwrap();
+        let command = command(&install, Draws::Game).unwrap();
         assert_eq!(command.get_program(), proton.join("proton"));
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["run".as_ref(), root.join("acs.exe").as_os_str()]);
@@ -356,46 +367,68 @@ mod tests {
 
         // With the patch's loader in the game folder, Wine is told to use it.
         std::fs::write(root.join("dwrite.dll"), "").unwrap();
-        assert_eq!(dll_overrides(&install, None).as_deref(), Some("dwrite=n,b"));
         assert_eq!(
-            dll_overrides(&install, Some("dxgi=b".to_owned())).as_deref(),
+            dll_overrides(&install, vk_renderer::draws(&install, false), None).as_deref(),
+            Some("dwrite=n,b")
+        );
+        assert_eq!(
+            dll_overrides(
+                &install,
+                vk_renderer::draws(&install, false),
+                Some("dxgi=b".to_owned())
+            )
+            .as_deref(),
             Some("dxgi=b;dwrite=n,b")
         );
 
         // A dbghelp.dll of unknown origin is left to Wine's judgement; the
         // Proton fix is preferred to Wine's own.
         std::fs::write(root.join("dbghelp.dll"), "MZ other").unwrap();
-        assert_eq!(dll_overrides(&install, None).as_deref(), Some("dwrite=n,b"));
+        assert_eq!(
+            dll_overrides(&install, vk_renderer::draws(&install, false), None).as_deref(),
+            Some("dwrite=n,b")
+        );
         std::fs::remove_file(root.join("dbghelp.dll")).unwrap();
         csp::apply_shim(&install).unwrap();
         assert_eq!(
-            dll_overrides(&install, None).as_deref(),
+            dll_overrides(&install, vk_renderer::draws(&install, false), None).as_deref(),
             Some("dwrite=n,b;dbghelp=n,b")
         );
         std::fs::write(root.join("d3dcompiler_47.dll"), "MZ").unwrap();
         assert_eq!(
-            dll_overrides(&install, None).as_deref(),
+            dll_overrides(&install, vk_renderer::draws(&install, false), None).as_deref(),
             Some("dwrite=n,b;d3dcompiler_47=n,b;dbghelp=n,b")
         );
 
         // The Vulkan renderer loads as the game's dinput8.dll; another mod's
         // is not Muretto's to switch on.
         std::fs::write(root.join("dinput8.dll"), "MZ other").unwrap();
-        let overrides = dll_overrides(&install, None).unwrap();
+        let overrides = dll_overrides(&install, vk_renderer::draws(&install, false), None).unwrap();
         assert!(!overrides.contains("dinput8"));
         std::fs::write(root.join("dinput8.dll"), "MZ acvk-hook").unwrap();
-        let overrides = dll_overrides(&install, None).unwrap();
+        let overrides = dll_overrides(&install, vk_renderer::draws(&install, false), None).unwrap();
         assert!(overrides.ends_with(";dinput8=n,b"));
-        let command = super::command(&install).unwrap();
+        let command = super::command(&install, vk_renderer::draws(&install, false)).unwrap();
         assert!(command.get_envs().any(|(k, _)| k == "ACVK_TRACK"));
 
         // A build that does without the patch keeps the patch out.
         std::fs::create_dir_all(root.join("acvk")).unwrap();
         std::fs::write(root.join("acvk/package.json"), r#"{"needs_csp": false}"#).unwrap();
         assert_eq!(
-            dll_overrides(&install, None).as_deref(),
+            dll_overrides(&install, vk_renderer::draws(&install, false), None).as_deref(),
             Some("dwrite=b;dinput8=n,b")
         );
+
+        // On a server the game draws, with the patch: the renderer does not
+        // see the other drivers there.
+        let online = vk_renderer::draws(&install, true);
+        assert_eq!(online, Draws::Game);
+        assert_eq!(
+            dll_overrides(&install, online, None).as_deref(),
+            Some("dwrite=n,b;d3dcompiler_47=n,b;dbghelp=n,b;dinput8=b")
+        );
+        let command = super::command(&install, online).unwrap();
+        assert!(!command.get_envs().any(|(k, _)| k == "ACVK_HOOK_SHOW"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -411,14 +444,14 @@ mod tests {
         let install = Install::at(root.clone(), Some(dir.join("steam")));
 
         // No patch: the game folder is left as it is.
-        prepare(&install).unwrap();
+        prepare(&install, Draws::Game).unwrap();
         assert!(install.logs_dir().is_dir());
         assert!(!fonts.join("system").exists());
 
         std::fs::write(root.join("dwrite.dll"), "").unwrap();
         std::fs::create_dir_all(fonts.join("system")).unwrap();
         std::fs::write(fonts.join("system/verdana.ttf"), "the player's").unwrap();
-        prepare(&install).unwrap();
+        prepare(&install, Draws::Game).unwrap();
         let read = |name: &str| std::fs::read_to_string(fonts.join("system").join(name)).unwrap();
         assert_eq!(read("segoeui.ttf"), "regular");
         assert_eq!(read("verdana.ttf"), "the player's");
@@ -485,7 +518,10 @@ mod tests {
                 "[HEADER]\nINPUT_METHOD={method}\n[CONTROLLERS]\nCON0=Wheel\n[STEER]\nJOY=0\n"
             );
             std::fs::write(&controls, bound).unwrap();
-            run(&install, &PluggedIn).unwrap().wait().unwrap();
+            run(&install, Draws::Game, &PluggedIn)
+                .unwrap()
+                .wait()
+                .unwrap();
             crate::ini::Ini::parse(&std::fs::read_to_string(&seen).unwrap())
         };
         assert_eq!(play("WHEEL").get("STEER", "JOY"), Some("1"));
