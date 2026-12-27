@@ -7,6 +7,7 @@ mod general;
 mod page;
 mod pages;
 mod patch;
+mod renderer;
 mod weather;
 
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use gpui_kit::{
     px, rgb, svg,
 };
 use muretto_core::{
-    packages::{csp, recipes::Recipe},
+    packages::{csp, recipes::Recipe, vk_renderer},
     prefs::Prefs,
     settings::binding::Control,
 };
@@ -34,12 +35,13 @@ use controls::{Bind, ControlsPage};
 use page::ConfigPage;
 use pages::{APPS_PAGE, ASSISTS_PAGE, AUDIO_PAGE, SYSTEM_PAGE, VIDEO_PAGE};
 use patch::PatchPage;
+use renderer::{RendererPage, ShowPatch};
 use weather::{WeatherEvent, WeatherPage};
 
 const CONTROLS_PAGE: &str = "Controls";
 
 /// Pages, grouped as in the sidebar. Only some exist yet.
-const GROUPS: [(&str, &[&str]); 3] = [
+const GROUPS: [(&str, &[&str]); 4] = [
     (
         "Assetto Corsa",
         &[
@@ -62,6 +64,7 @@ const GROUPS: [(&str, &[&str]); 3] = [
             "Graphics adjustments",
         ],
     ),
+    (RENDERER_GROUP, &[RENDERER_PAGE]),
     (
         "Launcher",
         &[
@@ -74,6 +77,8 @@ const GROUPS: [(&str, &[&str]); 3] = [
     ),
 ];
 const PATCH_GROUP: &str = "Custom Shaders Patch";
+const RENDERER_GROUP: &str = "Vulkan renderer";
+const RENDERER_PAGE: &str = "Renderer and updates";
 const PATCH_PAGE: &str = "Versions and updates";
 const WEATHER_PAGE: &str = "Weather FX";
 const ABOUT_PAGE: &str = "About and updates";
@@ -94,6 +99,7 @@ pub struct SettingsScreen {
     game: Entity<Game>,
     page: &'static str,
     patch: Entity<PatchPage>,
+    renderer: Entity<RendererPage>,
     weather: Entity<WeatherPage>,
     controls: Entity<ControlsPage>,
     /// The game's settings pages built from data, by name.
@@ -111,12 +117,14 @@ impl EventEmitter<SettingsEvent> for SettingsScreen {}
 impl SettingsScreen {
     pub fn new(
         game: Entity<Game>,
-        source: Arc<dyn csp::Source>,
+        patches: Arc<dyn csp::Source>,
+        renderers: Arc<dyn vk_renderer::Source>,
         prefs: Prefs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let patch = cx.new(|cx| PatchPage::new(game.clone(), source, cx));
+        let patch = cx.new(|cx| PatchPage::new(game.clone(), patches, cx));
+        let renderer = cx.new(|cx| RendererPage::new(game.clone(), renderers, cx));
         let weather = cx.new(|cx| WeatherPage::new(game.clone(), cx));
         let controls = cx.new(|cx| ControlsPage::new(game.clone(), window, cx));
         let config_pages = [
@@ -134,6 +142,9 @@ impl SettingsScreen {
         .collect();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all settings"));
         cx.observe(&patch, |_, _, cx| cx.notify()).detach();
+        cx.observe(&renderer, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&renderer, |this, _, _: &ShowPatch, cx| this.show_patch(cx))
+            .detach();
         cx.subscribe(&weather, |this, _, event, cx| match event {
             WeatherEvent::Get(recipe) => cx.emit(SettingsEvent::Get(recipe)),
             WeatherEvent::ShowPatch => this.show_patch(cx),
@@ -166,6 +177,7 @@ impl SettingsScreen {
             game,
             page: VIDEO_PAGE.name,
             patch,
+            renderer,
             weather,
             controls,
             config_pages,
@@ -187,6 +199,13 @@ impl SettingsScreen {
         }
         let words: &[&str] = match page {
             PATCH_PAGE => &["Custom Shaders Patch", "CSP", "Install", "Update", "Proton"],
+            RENDERER_PAGE => &[
+                "Renderer",
+                "Graphics",
+                "ac-vk-renderer",
+                "Install",
+                "Update",
+            ],
             WEATHER_PAGE => &["Weather", "Sky", "Clouds", "Pure", "Sol"],
             ABOUT_PAGE => &["Version", "Release"],
             GENERAL_PAGE => general::HOSTING_TERMS,
@@ -219,6 +238,7 @@ impl SettingsScreen {
 impl Render for SettingsScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, patch_state, patch_tone) = self.patch.read(cx).standing(cx);
+        let renderer_state = self.renderer.read(cx).standing(cx);
         let mut sidebar = div()
             .id("settings-pages")
             .flex()
@@ -241,11 +261,15 @@ impl Render for SettingsScreen {
                 continue;
             }
             shown += found.len();
-            // The longest heading breaks in two to leave room for the patch's
-            // state beside it.
-            let lines = match group.split_once(" Patch") {
-                Some((first, _)) => vec![first, "Patch"],
-                None => vec![group],
+            // Headings with a state beside them break in two to leave room.
+            let state = match group {
+                PATCH_GROUP => Some((patch_state, patch_tone)),
+                RENDERER_GROUP => Some(renderer_state),
+                _ => None,
+            };
+            let lines = match group.rsplit_once(' ') {
+                Some((first, last)) if state.is_some() => vec![first, last],
+                _ => vec![group],
             };
             sidebar = sidebar.child(
                 div()
@@ -263,11 +287,11 @@ impl Render for SettingsScreen {
                                 .map(|line| display(line, 14.).text_color(rgb(color::TEXT_MUTED))),
                         ),
                     )
-                    .when(group == PATCH_GROUP, |heading| {
+                    .when_some(state, |heading, (state, tone)| {
                         heading.child(
-                            tracked(&patch_state.to_uppercase(), px(10.), 0.12)
+                            tracked(&state.to_uppercase(), px(10.), 0.12)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(patch_tone)),
+                                .text_color(rgb(tone)),
                         )
                     }),
             );
@@ -325,6 +349,7 @@ impl Render for SettingsScreen {
 
         let page: AnyElement = match self.page {
             PATCH_PAGE => self.patch.clone().into_any_element(),
+            RENDERER_PAGE => self.renderer.clone().into_any_element(),
             WEATHER_PAGE => self.weather.clone().into_any_element(),
             CONTROLS_PAGE => self.controls.clone().into_any_element(),
             ABOUT_PAGE => about::about_page().into_any_element(),

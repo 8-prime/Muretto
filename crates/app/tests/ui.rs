@@ -27,7 +27,12 @@ use muretto_core::{
         self, Column, Facet, Found, Lobby, Server, Slot,
         offers::{Kind, Offer},
     },
-    packages::{Progress, csp, recipes::PURE, weather_fx},
+    packages::{
+        Progress, csp,
+        recipes::PURE,
+        vk_renderer::{self, Installed as Renderer},
+        weather_fx,
+    },
     session::SessionMode,
     steam::SteamUser,
 };
@@ -118,6 +123,39 @@ impl csp::Source for Shelf {
         )
         .unwrap();
         zip.finish().unwrap();
+        Ok(())
+    }
+}
+
+/// Stands in for the releases of the Vulkan renderer: two builds.
+struct Builds;
+
+impl vk_renderer::Source for Builds {
+    fn releases(&self) -> muretto_core::Result<Vec<vk_renderer::Release>> {
+        let release = |version: &str| vk_renderer::Release {
+            version: version.to_owned(),
+            published: "2026-12-27".to_owned(),
+            size_bytes: Some(20_000_000),
+            sha256: None,
+            url: String::new(),
+        };
+        Ok(vec![release("v0.2"), release("v0.1")])
+    }
+
+    fn fetch(
+        &self,
+        release: &vk_renderer::Release,
+        to: &Path,
+        _: &Progress,
+    ) -> muretto_core::Result<()> {
+        let package = format!(r#"{{"interface": 1, "version": "{}"}}"#, release.version);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let archive = zip_bytes(&[
+            ("acvk/acvk_hook.dll", "MZ acvk-hook"),
+            ("acvk/package.json", &package),
+            ("apps/lua/AcvkState/AcvkState.lua", ""),
+        ]);
+        std::fs::write(to, archive).unwrap();
         Ok(())
     }
 }
@@ -341,6 +379,7 @@ fn open_sized(
             |window, cx| {
                 let sources = Sources {
                     patches: Arc::new(patches),
+                    renderers: Arc::new(Builds),
                     servers: Arc::new(servers),
                     // Beside the game folder, so each test keeps its own.
                     saved_servers: Some(saved_servers(root)),
@@ -586,6 +625,90 @@ fn without_a_connection_the_known_builds_are_offered_and_failure_is_shown(cx: &m
     .unwrap();
     assert!(!root.join("dwrite.dll").exists());
     assert!(!root.join(".muretto/downloads").exists());
+}
+
+const RENDERER_PAGE: (&str, usize) = ("Vulkan renderer", 0);
+
+#[gpui_kit::test]
+fn the_latest_vulkan_renderer_is_installed_and_switched_from_settings(cx: &mut TestAppContext) {
+    let root = game_folder("renderer");
+    with_patch(&root);
+    let (window, game, _) = open(cx, &root);
+    let renderer = |cx: &mut TestAppContext| cx.update(|cx| game.read(cx).renderer.clone());
+    let state = |version: &str, chosen| {
+        Some(Renderer {
+            version: version.to_owned(),
+            chosen,
+            needs_patch: true,
+            online: false,
+            night: false,
+        })
+    };
+    assert_eq!(renderer(cx), None);
+
+    // Installing it is choosing it.
+    act(cx, window, |window, cx| window.click(SETTINGS, cx));
+    act(cx, window, |window, cx| window.click(RENDERER_PAGE, cx));
+    act(cx, window, |window, cx| {
+        window.click("renderer-install", cx)
+    });
+    assert_eq!(renderer(cx), state("v0.2", true));
+    assert!(root.join("dinput8.dll").is_file());
+
+    act(cx, window, |window, cx| window.click("renderer-game", cx));
+    assert_eq!(renderer(cx), state("v0.2", false));
+    assert!(!root.join("dinput8.dll").exists());
+    act(cx, window, |window, cx| window.click("renderer-vulkan", cx));
+    assert_eq!(renderer(cx), state("v0.2", true));
+
+    // An older build can be picked from the list.
+    act(cx, window, |window, cx| {
+        window.click(("renderer-version", 1usize), cx)
+    });
+    assert_eq!(renderer(cx), state("v0.1", true));
+
+    act(cx, window, |window, cx| window.click("renderer-remove", cx));
+    act(cx, window, |window, cx| {
+        window.click("renderer-remove-confirm", cx)
+    });
+    assert_eq!(renderer(cx), None);
+    assert!(!root.join("dinput8.dll").exists() && !root.join("acvk").exists());
+}
+
+#[gpui_kit::test]
+fn a_renderer_with_a_night_lights_the_whole_day(cx: &mut TestAppContext) {
+    let root = game_folder("night");
+    let package = r#"{"interface": 1, "version": "v0.3", "needs_csp": false, "night": true}"#;
+    for (path, contents) in [
+        ("acvk/acvk_hook.dll", "MZ acvk-hook"),
+        ("acvk/package.json", package),
+        ("dinput8.dll", "MZ acvk-hook"),
+        (
+            ".muretto/packages/ac-vk-renderer.json",
+            r#"{"version": "v0.3", "files": []}"#,
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let (window, game, _) = open(cx, &root);
+    let time = |cx: &mut TestAppContext| cx.update(|cx| game.read(cx).session().time_seconds);
+    act(cx, window, |window, cx| {
+        let rail = window.find_by_label("Time of day").bounds();
+        // The first session starts at half past two.
+        let at = 14.5 / 23.75;
+        let handle = gpui_kit::point(rail.left() + rail.size.width * at, rail.center().y);
+        let end = gpui_kit::point(rail.right() + px(40.), rail.center().y);
+        window.drag(handle, end, cx);
+    });
+    assert_eq!(time(cx), 23 * 3600 + 45 * 60);
+
+    // The game itself has no night.
+    act(cx, window, |window, cx| window.click(SETTINGS, cx));
+    act(cx, window, |window, cx| window.click(RENDERER_PAGE, cx));
+    act(cx, window, |window, cx| window.click("renderer-game", cx));
+    assert_eq!(time(cx), 18 * 3600);
 }
 
 const WEATHER_PAGE: (&str, usize) = ("Custom Shaders Patch", 3);
@@ -1522,6 +1645,9 @@ fn a_host_is_added_given_a_preset_and_runs_it_after_its_content_goes_up(cx: &mut
     })
     .unwrap();
     act(cx, window, |window, cx| window.click(SETTINGS, cx));
+    // In a window this low the page is further down the list: search for it.
+    act(cx, window, |window, cx| window.click("settings-search", cx));
+    act(cx, window, |window, cx| window.input("hosting", cx));
     act(cx, window, |window, cx| {
         window.click(("Launcher", 0usize), cx)
     });

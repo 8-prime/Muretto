@@ -15,7 +15,8 @@ use clap::{
 };
 use muretto_core::{
     Car, Install, Library, SessionConfig, Skin, Track, TrackLayout, Weather, input, launch,
-    session::{AssistPreset, Assists, SessionMode, TIME_MAX, TIME_MIN, format_time},
+    packages::vk_renderer,
+    session::{AssistPreset, Assists, SessionMode, TIME_FLOWS, format_time, hours},
     settings::{self, Config},
 };
 
@@ -86,9 +87,12 @@ pub struct Drive {
     /// How fast the opponents are, in percent
     #[arg(long, value_name = "PERCENT", value_parser = value_parser!(u32).range(70..=100))]
     ai_strength: Option<u32>,
-    /// Time of day, 08:00 to 18:00
+    /// Time of day, 08:00 to 18:00; any time with the Vulkan renderer
     #[arg(long, value_name = "HH:MM", value_parser = parse_time)]
     time: Option<u32>,
+    /// How many times faster than a clock the day passes
+    #[arg(long, value_name = "TIMES", value_parser = value_parser!(u32).range(1..=MOST_TIME_FLOW))]
+    time_flow: Option<u32>,
     /// See `muretto weather`
     #[arg(long)]
     weather: Option<String>,
@@ -96,6 +100,8 @@ pub struct Drive {
     #[arg(long, value_parser = one_of(&AssistPreset::ALL, AssistPreset::label))]
     assists: Option<AssistPreset>,
 }
+
+const MOST_TIME_FLOW: i64 = TIME_FLOWS[TIME_FLOWS.len() - 1] as i64;
 
 /// Takes one of `all` by its label, written "time-attack".
 fn one_of<T: Copy + Send + Sync + 'static>(
@@ -116,20 +122,11 @@ fn parse_time(text: &str) -> Result<u32, String> {
             .then(|| part.parse::<u32>().ok())
             .flatten()
     };
-    let seconds = text
-        .split_once(':')
+    text.split_once(':')
         .and_then(|(hours, minutes)| Some((two_digits(hours)?, two_digits(minutes)?)))
-        .filter(|(_, minutes)| *minutes < 60)
+        .filter(|(hours, minutes)| *hours < 24 && *minutes < 60)
         .map(|(hours, minutes)| hours * 3600 + minutes * 60)
-        .ok_or("expected a time such as 14:30")?;
-    if !(TIME_MIN..=TIME_MAX).contains(&seconds) {
-        return Err(format!(
-            "the game can only light {} to {}",
-            format_time(TIME_MIN),
-            format_time(TIME_MAX)
-        ));
-    }
-    Ok(seconds)
+        .ok_or_else(|| "expected a time such as 14:30".to_owned())
 }
 
 /// Release builds on Windows have no console of their own: borrow the one
@@ -175,7 +172,8 @@ fn print(text: &str) {
 }
 
 fn drive(install: &Install, library: &Library, options: &Drive) -> Result<(), String> {
-    let session = session(library, &Config::load(install), options)?;
+    let night = vk_renderer::has_night(install);
+    let session = session(library, &Config::load(install), night, options)?;
     let car = library.car(&session.car_id).map_or("", |car| &car.name);
     let track = library.track(&session.track_id).map_or("", |track| {
         &track.layout(session.layout_id.as_deref()).full_name
@@ -197,7 +195,12 @@ fn drive(install: &Install, library: &Library, options: &Drive) -> Result<(), St
 }
 
 /// The session the window would open with, changed by `options`.
-fn session(library: &Library, config: &Config, options: &Drive) -> Result<SessionConfig, String> {
+fn session(
+    library: &Library,
+    config: &Config,
+    night: bool,
+    options: &Drive,
+) -> Result<SessionConfig, String> {
     let mut session = SessionConfig::first_run(library)
         .ok_or("the game has no car or no track that can be driven")?;
     if config.has_own(settings::ASSISTS) {
@@ -248,7 +251,18 @@ fn session(library: &Library, config: &Config, options: &Drive) -> Result<Sessio
         session.ai_strength = strength;
     }
     if let Some(time) = options.time {
+        let (first, last) = hours(night);
+        if !(first..=last).contains(&time) {
+            return Err(format!(
+                "the game can only light {} to {}",
+                format_time(first),
+                format_time(last)
+            ));
+        }
         session.time_seconds = time;
+    }
+    if let Some(flow) = options.time_flow {
+        session.time_multiplier = flow;
     }
     if let Some(weather) = &options.weather {
         session.weather_id = pick("weather", &library.weather, weather)?.id.clone();

@@ -9,8 +9,8 @@ use gpui_kit::{
 use muretto_core::{
     Library, SessionConfig,
     session::{
-        Aid, AssistPreset, Assists, GridKind, SessionMode, TIME_MAX, TIME_MIN, TrackSurface,
-        compass, format_time,
+        Aid, AssistPreset, Assists, GridKind, SessionMode, TIME_FLOWS, TrackSurface, compass,
+        format_time,
     },
 };
 
@@ -39,6 +39,7 @@ pub struct DriveScreen {
     grid: ChoiceField<GridKind>,
     weather: ChoiceField<String>,
     surface: ChoiceField<TrackSurface>,
+    time_flow: ChoiceField<u32>,
     /// `None` stands for assists set one by one in Settings.
     assists: ChoiceField<Option<AssistPreset>>,
     abs: ChoiceField<Aid>,
@@ -58,6 +59,8 @@ pub struct DriveScreen {
     listed_car: String,
     /// What the assists' lists were last built for.
     listed_assists: Assists,
+    /// What the time's range was last built for.
+    listed_hours: (u32, u32),
     all_skins: bool,
 }
 
@@ -73,6 +76,7 @@ impl DriveScreen {
         let library = state.library.clone();
         let layouts = layout_options(state);
         let grids = grid_options(&session, &library);
+        let hours = state.hours();
 
         cx.observe_in(&game, window, |this, _, window, cx| {
             this.sync(window, cx);
@@ -123,6 +127,13 @@ impl DriveScreen {
                 window,
                 cx,
                 |this, surface, _, cx| this.edit(cx, |s| s.surface = surface),
+            ),
+            time_flow: ChoiceField::new(
+                time_flows(session.time_multiplier),
+                &session.time_multiplier,
+                window,
+                cx,
+                |this, flow, _, cx| this.edit(cx, |s| s.time_multiplier = flow),
             ),
             assists: ChoiceField::new(
                 AssistPreset::ALL
@@ -193,13 +204,8 @@ impl DriveScreen {
                 cx,
                 |this, v, cx| this.edit(cx, |s| s.ai_aggression = v as u32),
             ),
-            // Quarter-hour steps across the hours the game can light.
-            time: RangeField::new(
-                (TIME_MIN as f32, TIME_MAX as f32, 900.),
-                session.time_seconds as f32,
-                cx,
-                |this, v, cx| this.edit(cx, |s| s.time_seconds = v as u32),
-            ),
+            time: time_field(hours, session.time_seconds, cx),
+            listed_hours: hours,
             ambient: RangeField::new(
                 (0., 40., 1.),
                 session.ambient_c as f32,
@@ -223,6 +229,7 @@ impl DriveScreen {
         let game = self.game.read(cx);
         let session = game.session().clone();
         let library = game.library.clone();
+        let hours = game.hours();
         let layouts = (self.listed_track != session.track_id).then(|| layout_options(game));
 
         if let Some(layouts) = layouts {
@@ -235,6 +242,10 @@ impl DriveScreen {
                 .set_options(grid_options(&session, &library), &session.grid, window, cx);
             self.listed_car = session.car_id.clone();
             self.all_skins = false;
+        }
+        if self.listed_hours != hours {
+            self.time = time_field(hours, session.time_seconds, cx);
+            self.listed_hours = hours;
         }
         self.laps.set(session.laps, window, cx);
         self.opponents.set(session.opponents, window, cx);
@@ -555,7 +566,11 @@ impl DriveScreen {
                                     format_time(session.time_seconds),
                                     self.time.element("Time of day", cx),
                                 ))
-                                .child(caption(format!("Time flow ×{}", session.time_multiplier))),
+                                .child(caption(if game.hours().0 == 0 {
+                                    "Night from about 18:30 to 7:30"
+                                } else {
+                                    "The game has no night"
+                                })),
                         )
                         .child(
                             column()
@@ -586,13 +601,23 @@ impl DriveScreen {
                         ),
                 )
                 .child(
-                    div().flex().gap(GAP).child(
-                        column()
-                            .flex_none()
-                            .w(px(200.))
-                            .child(field("Track surface", self.surface.element()))
-                            .child(caption(session.surface.summary())),
-                    ),
+                    div()
+                        .flex()
+                        .gap(GAP)
+                        .child(
+                            column()
+                                .flex_none()
+                                .w(px(200.))
+                                .child(field("Track surface", self.surface.element()))
+                                .child(caption(session.surface.summary())),
+                        )
+                        .child(
+                            column()
+                                .flex_none()
+                                .w(px(200.))
+                                .child(field("Time flow", self.time_flow.element()))
+                                .child(caption(day_length(session.time_multiplier))),
+                        ),
                 ),
         )
     }
@@ -697,6 +722,34 @@ fn shares(current: u32) -> Vec<(u32, SharedString)> {
 
 fn rates(current: u32) -> Vec<(u32, SharedString)> {
     amounts([0, 1, 2, 3, 4, 5], current, |rate| format!("×{rate}"))
+}
+
+/// How long a day of the game takes.
+fn day_length(flow: u32) -> String {
+    let minutes = 24 * 60 / flow.max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("A day takes {minutes} min"),
+        (hours, 0) => format!("A day takes {hours} h"),
+        (hours, minutes) => format!("A day takes {hours} h {minutes} min"),
+    }
+}
+
+fn time_flows(current: u32) -> Vec<(u32, SharedString)> {
+    amounts(TIME_FLOWS, current, |flow| format!("×{flow}"))
+}
+
+/// Quarter-hour steps across the hours that can be lit.
+fn time_field(
+    (first, last): (u32, u32),
+    seconds: u32,
+    cx: &mut Context<DriveScreen>,
+) -> RangeField {
+    RangeField::new(
+        (first as f32, last as f32, 900.),
+        seconds as f32,
+        cx,
+        |this, v, cx| this.edit(cx, |s| s.time_seconds = v as u32),
+    )
 }
 
 fn amounts<const N: usize>(

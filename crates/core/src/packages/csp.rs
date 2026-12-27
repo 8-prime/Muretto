@@ -9,15 +9,17 @@
 use std::path::Path;
 
 use super::{
-    Progress, Receipt, Replaced, Staged,
+    Progress, Receipt, Replaced, Staged, create_parent,
     d3dcompiler::{self, Compiler},
     download, downloads_dir, fetch_text, uninstall,
 };
-use crate::{Error, Install, Result, ini::Ini, io_err, lenient};
+use crate::{Error, Install, Result, ini::Ini, install::Runtime, io_err, lenient};
 
 pub const ID: &str = "csp";
 const PAGE: &str = "https://acstuff.club/patch/";
 const LOADER: &str = "dwrite.dll";
+/// Where the loader waits while the game is to run without the patch.
+const PARKED: &str = ".muretto/parked/dwrite.dll";
 const MANIFEST: &str = "extension/config/data_manifest.ini";
 
 /// The patch as found in the game folder.
@@ -162,7 +164,8 @@ impl Source for Official {
 /// The patch in this game folder, if its loader and data are both present.
 pub fn installed(install: &Install) -> Option<Installed> {
     let root = &install.root;
-    if !root.join(LOADER).is_file() || !root.join("extension").is_dir() {
+    let loader = root.join(LOADER).is_file() || root.join(PARKED).is_file();
+    if !loader || !root.join("extension").is_dir() {
         return None;
     }
     let (version, build) = std::fs::read(root.join(MANIFEST))
@@ -220,10 +223,37 @@ pub fn install_from_file(
 /// its `extension` folder may hold other mods that Muretto cannot tell apart.
 pub fn remove(install: &Install) -> Result<()> {
     remove_proton_fix(install)?;
+    remove_file(&install.root.join(PARKED))?;
     if uninstall(&install.root, ID)? {
         return Ok(());
     }
     remove_file(&install.root.join(LOADER))
+}
+
+/// Has the game load the patch or not from its next start on, without
+/// changing what is installed. Windows loads a `dwrite.dll` beside the game
+/// whatever one does, so there it is set aside. Under Proton the DLL
+/// overrides of [`crate::launch`] decide, and nothing is moved.
+pub(crate) fn set_loading(install: &Install, on: bool) -> Result<()> {
+    if install.runtime != Runtime::Native {
+        return Ok(());
+    }
+    let loader = install.root.join(LOADER);
+    let parked = install.root.join(PARKED);
+    let (from, to) = if on {
+        (&parked, &loader)
+    } else {
+        (&loader, &parked)
+    };
+    if !from.is_file() {
+        return Ok(());
+    }
+    if on && loader.is_file() {
+        // The patch was installed anew meanwhile: that copy counts.
+        return remove_file(&parked);
+    }
+    create_parent(to)?;
+    std::fs::rename(from, to).map_err(io_err(to))
 }
 
 fn remove_file(path: &Path) -> Result<()> {
@@ -477,6 +507,35 @@ mod tests {
         remove(&install).unwrap();
         assert_eq!(installed(&install), None);
         assert!(install.root.join("extension/weather/pure").is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn on_windows_the_loader_is_set_aside_and_comes_back() {
+        let dir = temp_dir("csp-parked");
+        let mut install = Install::at(dir.join("steamapps/common/assettocorsa"), None);
+        std::fs::create_dir_all(install.root.join("extension")).unwrap();
+        let loader = install.root.join(LOADER);
+        std::fs::write(&loader, "old").unwrap();
+
+        install.runtime = Runtime::Native;
+        set_loading(&install, false).unwrap();
+        set_loading(&install, false).unwrap();
+        assert!(!loader.exists());
+        assert!(installed(&install).is_some(), "still installed, only off");
+        set_loading(&install, true).unwrap();
+        set_loading(&install, true).unwrap();
+        assert_eq!(std::fs::read(&loader).unwrap(), b"old");
+
+        // A newer copy installed meanwhile is not undone.
+        set_loading(&install, false).unwrap();
+        std::fs::write(&loader, "new").unwrap();
+        set_loading(&install, true).unwrap();
+        assert_eq!(std::fs::read(&loader).unwrap(), b"new");
+
+        set_loading(&install, false).unwrap();
+        remove(&install).unwrap();
+        assert_eq!(installed(&install), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

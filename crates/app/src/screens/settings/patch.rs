@@ -88,6 +88,9 @@ impl PatchPage {
         let Some(patch) = &self.game.read(cx).patch else {
             return ("Not installed", "Missing", color::WARN);
         };
+        if !self.game.read(cx).patch_runs() {
+            return ("Off for the Vulkan renderer", "Off", color::TEXT_MUTED);
+        }
         let recommended = self.catalogue().and_then(Catalogue::recommended);
         match (&patch.version, recommended) {
             (Some(version), Some(recommended))

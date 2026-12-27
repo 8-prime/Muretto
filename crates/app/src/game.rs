@@ -10,8 +10,8 @@ use std::{
 use gpui_kit::{Context, SharedString};
 use muretto_core::{
     Car, Install, Library, SessionConfig, Skin, Track, TrackLayout, input, launch,
-    packages::csp,
-    session::{Assists, SessionMode},
+    packages::{csp, vk_renderer},
+    session::{Assists, SessionMode, hours},
     settings::{self, Config},
 };
 
@@ -31,6 +31,8 @@ pub struct Game {
     pub patch: Option<csp::Installed>,
     /// Muretto's fix that lets the patch work under Proton.
     pub proton_fix: csp::ProtonFix,
+    /// The Vulkan renderer, and whether the game draws with it.
+    pub renderer: Option<vk_renderer::Installed>,
     /// Goes up whenever the mods in the game folder may have changed, so
     /// views that read them from disk know when to look again.
     pub installed_revision: u64,
@@ -59,6 +61,7 @@ impl Game {
             config_error: None,
             patch: csp::installed(&install),
             proton_fix: csp::proton_fix(&install),
+            renderer: vk_renderer::installed(&install),
             installed_revision: 0,
             install,
             library: Arc::new(library),
@@ -74,6 +77,9 @@ impl Game {
     pub fn refresh_installed(&mut self, cx: &mut Context<Self>) {
         self.patch = csp::installed(&self.install);
         self.proton_fix = csp::proton_fix(&self.install);
+        self.renderer = vk_renderer::installed(&self.install);
+        let (first, last) = self.hours();
+        self.session.time_seconds = self.session.time_seconds.clamp(first, last);
         self.installed_revision += 1;
         cx.notify();
     }
@@ -125,6 +131,23 @@ impl Game {
         self.edit(cx, |session| change(&mut session.assists));
         let ini = self.session.assists.to_ini();
         self.config.replace(settings::ASSISTS, ini)
+    }
+
+    /// Whether the next start loads Custom Shaders Patch: it is installed,
+    /// and the Vulkan renderer does not take its place.
+    pub fn patch_runs(&self) -> bool {
+        self.patch.is_some() && self.renderer_alone().is_none()
+    }
+
+    /// The Vulkan renderer, if it draws the next session by itself.
+    fn renderer_alone(&self) -> Option<&vk_renderer::Installed> {
+        let renderer = self.renderer.as_ref();
+        renderer.filter(|r| r.chosen && !r.needs_patch)
+    }
+
+    /// The first and the last time that the next session may start at.
+    pub fn hours(&self) -> (u32, u32) {
+        hours(self.renderer_alone().is_some_and(|r| r.night))
     }
 
     pub fn session(&self) -> &SessionConfig {
