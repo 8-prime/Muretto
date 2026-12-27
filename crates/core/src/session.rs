@@ -330,8 +330,21 @@ pub struct SessionConfig {
     pub driver_name: String,
 }
 
-pub const TIME_MIN: u32 = 8 * 3600;
-pub const TIME_MAX: u32 = 18 * 3600;
+/// How many times faster than a clock the day may pass.
+pub const TIME_FLOWS: [u32; 8] = [1, 2, 5, 10, 20, 30, 60, 120];
+
+const TIME_MIN: u32 = 8 * 3600;
+const TIME_MAX: u32 = 18 * 3600;
+
+/// The first and the last time a session may start at: the hours the game
+/// can light, or the whole day if what draws it has a night.
+pub fn hours(night: bool) -> (u32, u32) {
+    if night {
+        (0, 24 * 3600 - 15 * 60)
+    } else {
+        (TIME_MIN, TIME_MAX)
+    }
+}
 
 impl SessionConfig {
     /// A sensible first session for a fresh install: a short race in the
@@ -542,13 +555,14 @@ impl SessionConfig {
         ini.set("LIGHTING", "SUN_ANGLE", sun_angle(self.time_seconds))
             .set("LIGHTING", "TIME_MULT", self.time_multiplier)
             .set("LIGHTING", "CLOUD_SPEED", 0.2)
-            // Custom Shaders Patch's Weather FX ignores the sun angle and
-            // takes the time of day from a date, using the current time when
-            // none is given. These are the keys Content Manager writes.
+            // The Vulkan renderer takes the time from here. Custom Shaders
+            // Patch's Weather FX ignores the sun angle and takes it from a
+            // date, using the current time when none is given. These are the
+            // keys Content Manager writes.
             .set(
                 "LIGHTING",
                 "__CM_UNCLAMPED_SUN_ANGLE",
-                sun_angle(self.time_seconds),
+                full_sun_angle(self.time_seconds),
             )
             .set(
                 "LIGHTING",
@@ -638,7 +652,12 @@ struct Stage {
 /// The game expresses time of day as the sun's angle: 0° at 13:00, 16° per
 /// hour, limited to the 08:00–18:00 range it can light.
 pub fn sun_angle(seconds_since_midnight: u32) -> i32 {
-    let seconds = seconds_since_midnight.clamp(TIME_MIN, TIME_MAX) as f64;
+    full_sun_angle(seconds_since_midnight.clamp(TIME_MIN, TIME_MAX))
+}
+
+/// The same at any time of the day.
+fn full_sun_angle(seconds_since_midnight: u32) -> i32 {
+    let seconds = f64::from(seconds_since_midnight);
     (16.0 * (seconds - 13.0 * 3600.0) / 3600.0).round() as i32
 }
 
@@ -653,7 +672,7 @@ fn today() -> u64 {
 /// The timestamp Custom Shaders Patch reads as `day` at the given time of
 /// day. It treats the time of day as the track's local time.
 fn patch_date(day: u64, seconds_since_midnight: u32) -> u64 {
-    day + u64::from(seconds_since_midnight.clamp(TIME_MIN, TIME_MAX))
+    day + u64::from(seconds_since_midnight)
 }
 
 pub fn format_time(seconds_since_midnight: u32) -> String {
@@ -801,6 +820,19 @@ mod tests {
     }
 
     #[test]
+    fn night_is_told_to_who_knows_it() {
+        let mut config = config();
+        config.time_seconds = 22 * 3600;
+        config.time_multiplier = 60;
+        let ini = config.race_ini(&library());
+        assert_eq!(ini.get("LIGHTING", "SUN_ANGLE"), Some("80"));
+        assert_eq!(ini.get("LIGHTING", "__CM_UNCLAMPED_SUN_ANGLE"), Some("144"));
+        assert_eq!(ini.get("LIGHTING", "TIME_MULT"), Some("60"));
+        assert_eq!(hours(false), (8 * 3600, 18 * 3600));
+        assert_eq!(hours(true).0, 0);
+    }
+
+    #[test]
     fn solo_modes_have_no_opponents_and_no_lap_limit() {
         let mut config = config();
         config.mode = SessionMode::Hotlap;
@@ -847,6 +879,7 @@ mod tests {
         assert_eq!(format_time(14 * 3600 + 30 * 60), "14:30");
         assert_eq!(sun_angle(8 * 3600), -80);
         assert_eq!(sun_angle(23 * 3600), 80);
+        assert_eq!(full_sun_angle(23 * 3600), 160);
         // 2026-11-15, as Weather FX was seen to read it.
         assert_eq!(
             patch_date(1_794_700_800, 14 * 3600 + 30 * 60),

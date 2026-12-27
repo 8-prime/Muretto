@@ -50,6 +50,8 @@ pub struct Installed {
     pub needs_patch: bool,
     /// It sees the other drivers on a server.
     pub online: bool,
+    /// It has a night, which the game does not.
+    pub night: bool,
 }
 
 /// What draws a session.
@@ -142,6 +144,7 @@ pub fn installed(install: &Install) -> Option<Installed> {
         chosen: chosen(install),
         needs_patch: needs_patch(&package),
         online: sees_servers(&package),
+        night: package["night"] == true,
     })
 }
 
@@ -174,6 +177,11 @@ pub fn draws(install: &Install, online: bool) -> Draws {
     } else {
         Draws::Vulkan
     }
+}
+
+/// Whether sessions may be at night: only the renderer has one.
+pub fn has_night(install: &Install) -> bool {
+    draws(install, false) == Draws::Vulkan && package(install)["night"] == true
 }
 
 /// Whether the game draws with the renderer when started.
@@ -439,6 +447,7 @@ mod tests {
             chosen,
             needs_patch: true,
             online: false,
+            night: false,
         };
 
         assert_eq!(put("v1"), state("v1", true));
@@ -491,19 +500,20 @@ mod tests {
         let first = install_from_file(&install, &archive, &Progress::new()).unwrap();
         assert!(first.chosen && !first.needs_patch);
         assert_eq!(draws(&install, false), Draws::Vulkan);
-        assert!(!first.online);
+        assert!(!first.online && !first.night && !has_night(&install));
         assert_eq!(draws(&install, true), Draws::Game);
 
-        let package = r#"{"interface": 1, "version": "v3", "needs_csp": false, "online": true}"#;
+        let package = r#"{"interface": 1, "version": "v3", "needs_csp": false, "online": true, "night": true}"#;
         build_with(&archive, package, "MZ acvk-hook");
         let next = install_from_file(&install, &archive, &Progress::new()).unwrap();
-        assert!(next.online);
+        assert!(next.online && next.night && has_night(&install));
         assert_eq!(draws(&install, true), Draws::Vulkan);
 
         with_patch(&install);
         csp::set_loading(&install, false).unwrap();
         assert!(!install.root.join("dwrite.dll").exists());
         unchoose(&install).unwrap();
+        assert!(!has_night(&install));
         assert!(install.root.join("dwrite.dll").exists());
         assert_eq!(draws(&install, false), Draws::Game);
         std::fs::remove_dir_all(dir).unwrap();

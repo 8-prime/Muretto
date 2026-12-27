@@ -15,6 +15,7 @@ use crate::{
         csp,
         vk_renderer::{self, Draws},
     },
+    session::hours,
     settings::binding,
 };
 
@@ -24,6 +25,9 @@ use crate::{
 pub fn write_session(install: &Install, library: &Library, config: &SessionConfig) -> Result<()> {
     prepare(install, vk_renderer::draws(install, false))?;
     let cfg = install.cfg_dir();
+    let mut config = config.clone();
+    let (first, last) = hours(vk_renderer::has_night(install));
+    config.time_seconds = config.time_seconds.clamp(first, last);
     write(&cfg.join("race.ini"), &config.race_ini(library).to_string())?;
     write(
         &cfg.join("assists.ini"),

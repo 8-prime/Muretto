@@ -11,7 +11,7 @@ use gpui_kit::{Context, SharedString};
 use muretto_core::{
     Car, Install, Library, SessionConfig, Skin, Track, TrackLayout, input, launch,
     packages::{csp, vk_renderer},
-    session::{Assists, SessionMode},
+    session::{Assists, SessionMode, hours},
     settings::{self, Config},
 };
 
@@ -78,6 +78,8 @@ impl Game {
         self.patch = csp::installed(&self.install);
         self.proton_fix = csp::proton_fix(&self.install);
         self.renderer = vk_renderer::installed(&self.install);
+        let (first, last) = self.hours();
+        self.session.time_seconds = self.session.time_seconds.clamp(first, last);
         self.installed_revision += 1;
         cx.notify();
     }
@@ -134,8 +136,18 @@ impl Game {
     /// Whether the next start loads Custom Shaders Patch: it is installed,
     /// and the Vulkan renderer does not take its place.
     pub fn patch_runs(&self) -> bool {
-        let replaced = |r: &vk_renderer::Installed| r.chosen && !r.needs_patch;
-        self.patch.is_some() && !self.renderer.as_ref().is_some_and(replaced)
+        self.patch.is_some() && self.renderer_alone().is_none()
+    }
+
+    /// The Vulkan renderer, if it draws the next session by itself.
+    fn renderer_alone(&self) -> Option<&vk_renderer::Installed> {
+        let renderer = self.renderer.as_ref();
+        renderer.filter(|r| r.chosen && !r.needs_patch)
+    }
+
+    /// The first and the last time that the next session may start at.
+    pub fn hours(&self) -> (u32, u32) {
+        hours(self.renderer_alone().is_some_and(|r| r.night))
     }
 
     pub fn session(&self) -> &SessionConfig {

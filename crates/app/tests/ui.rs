@@ -641,6 +641,7 @@ fn the_latest_vulkan_renderer_is_installed_and_switched_from_settings(cx: &mut T
             chosen,
             needs_patch: true,
             online: false,
+            night: false,
         })
     };
     assert_eq!(renderer(cx), None);
@@ -672,6 +673,42 @@ fn the_latest_vulkan_renderer_is_installed_and_switched_from_settings(cx: &mut T
     });
     assert_eq!(renderer(cx), None);
     assert!(!root.join("dinput8.dll").exists() && !root.join("acvk").exists());
+}
+
+#[gpui_kit::test]
+fn a_renderer_with_a_night_lights_the_whole_day(cx: &mut TestAppContext) {
+    let root = game_folder("night");
+    let package = r#"{"interface": 1, "version": "v0.3", "needs_csp": false, "night": true}"#;
+    for (path, contents) in [
+        ("acvk/acvk_hook.dll", "MZ acvk-hook"),
+        ("acvk/package.json", package),
+        ("dinput8.dll", "MZ acvk-hook"),
+        (
+            ".muretto/packages/ac-vk-renderer.json",
+            r#"{"version": "v0.3", "files": []}"#,
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let (window, game, _) = open(cx, &root);
+    let time = |cx: &mut TestAppContext| cx.update(|cx| game.read(cx).session().time_seconds);
+    act(cx, window, |window, cx| {
+        let rail = window.find_by_label("Time of day").bounds();
+        // The first session starts at half past two.
+        let at = 14.5 / 23.75;
+        let handle = gpui_kit::point(rail.left() + rail.size.width * at, rail.center().y);
+        let end = gpui_kit::point(rail.right() + px(40.), rail.center().y);
+        window.drag(handle, end, cx);
+    });
+    assert_eq!(time(cx), 23 * 3600 + 45 * 60);
+
+    // The game itself has no night.
+    act(cx, window, |window, cx| window.click(SETTINGS, cx));
+    act(cx, window, |window, cx| window.click(RENDERER_PAGE, cx));
+    act(cx, window, |window, cx| window.click("renderer-game", cx));
+    assert_eq!(time(cx), 18 * 3600);
 }
 
 const WEATHER_PAGE: (&str, usize) = ("Custom Shaders Patch", 3);

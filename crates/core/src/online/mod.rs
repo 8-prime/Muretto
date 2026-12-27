@@ -166,6 +166,10 @@ pub struct Server {
     pub current: Option<SessionKind>,
     /// Seconds left in the current session.
     pub time_left: u64,
+    /// The time of day as the game counts it, see
+    /// [`sun_angle`](crate::session::sun_angle). Servers that have a night
+    /// go beyond what the game can light.
+    pub sun_angle: Option<i32>,
     /// (name, two-letter code)
     pub country: Option<(String, String)>,
     pub password: bool,
@@ -254,6 +258,10 @@ impl Server {
             },
             sessions,
             current,
+            sun_angle: value
+                .get("timeofday")
+                .and_then(Value::as_f64)
+                .map(|angle| angle.round() as i32),
             time_left: number("timeleft").unwrap_or(0),
             country,
             password: value.get("pass").is_some_and(lenient_flag),
@@ -1108,6 +1116,10 @@ impl Join<'_> {
             .set("REMOTE", "TEAM", "")
             .set("REMOTE", "GUID", &self.player.id)
             .set("REMOTE", "PASSWORD", self.password);
+        // The server tells the game the time, but only within its hours.
+        if let Some(angle) = server.sun_angle {
+            ini.set("LIGHTING", "__CM_UNCLAMPED_SUN_ANGLE", angle);
+        }
         ini.set("REPLAY", "ACTIVE", 0);
         ini.set("GHOST_CAR", "PLAYING", 0)
             .set("GHOST_CAR", "RECORDING", 0);
@@ -1137,7 +1149,7 @@ mod tests {
        "session":0,"sessiontypes":[1],"durations":[172800],"timeleft":81821,
        "country":["Saudi Arabia","SA"],"pass":1,"inverted":0},
       {"ip":"148.251.69.57","port":9605,"cport":8085,"tport":9605,
-       "name":"Shutoko night","clients":43,"maxclients":43,
+       "name":"Shutoko night","clients":43,"maxclients":43,"timeofday":-208,
        "track":"csp/2651/../e/../park-short","cars":["ks_mazda_mx5_cup"],
        "session":3,"sessiontypes":["1","2","3"],"durations":["145","60","12"],"timeleft":0,
        "country":["Korea"," Republic of","KR"],"pass":false},
@@ -1361,6 +1373,7 @@ mod tests {
         assert_eq!(get("REMOTE", "GUID"), player.id);
         assert_eq!(get("REMOTE", "NAME"), "L. Brandt");
         assert_eq!(get("CAR_0", "DRIVER_NAME"), "L. Brandt");
+        assert_eq!(get("LIGHTING", "__CM_UNCLAMPED_SUN_ANGLE"), "-208");
     }
 
     #[test]

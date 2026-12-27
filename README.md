@@ -134,6 +134,11 @@ files name only the player's own car there, so the renderer would leave the
 other drivers out of the picture. A build that can see them says
 `"online": true` in its `acvk/package.json`, and is then used online too.
 
+The game lights the hours from 8:00 to 18:00. A build that has a night says
+`"night": true`, and sessions may then start at any time. Such a build reads
+the time from `__CM_UNCLAMPED_SUN_ANGLE` in `race.ini`, where joining a server
+writes the time that the server reports.
+
 ## What Muretto writes into the game folder
 
 Installing a package (Custom Shaders Patch, the Vulkan renderer and Pure, under Settings) unpacks it
