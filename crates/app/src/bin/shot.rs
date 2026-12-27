@@ -8,7 +8,8 @@
 //! fifth section. `drop=<file>` hands a file to the open get-a-mod dialog,
 //! or with none open installs what is in it as a drop on the
 //! window does; `drag=<file>` holds a file over the window without letting
-//! go; `type=<text>` types into whatever has focus; `wait=<ms>` waits for
+//! go; `type=<text>` types into whatever has focus; `now=<id>` clicks without
+//! waiting for the work that starts, to capture it under way; `wait=<ms>` waits for
 //! background work.
 
 use std::{sync::Arc, time::Duration};
@@ -124,6 +125,11 @@ fn main() {
             settle(&mut cx);
             continue;
         }
+        // "now=drive" clicks, and does not wait for what that sets off.
+        let (id, waits) = match id.strip_prefix("now=") {
+            Some(id) => (id.to_owned(), false),
+            None => (id, true),
+        };
         // "section:4" names the fifth of a numbered family of elements.
         let numbered = id
             .split_once(':')
@@ -134,7 +140,9 @@ fn main() {
         };
         cx.update_window(window, |_, window, cx| window.click(id, cx))
             .expect("the element is clicked");
-        settle(&mut cx);
+        if waits {
+            settle(&mut cx);
+        }
     }
 
     cx.capture_screenshot(window)

@@ -1,4 +1,24 @@
-use gpui_kit::{Hsla, IntoElement, PathBuilder, Pixels, canvas, point, prelude::*};
+use gpui_kit::{
+    Hsla, IntoElement, PathBuilder, Pixels, canvas, div, point, prelude::*, px, relative, rgb,
+};
+
+use crate::theme::color;
+
+/// How much of some work is done, as a thin bar.
+pub fn meter(fraction: f32) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .bg(rgb(color::BORDER))
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .rounded_full()
+                .bg(rgb(color::ACCENT)),
+        )
+}
 
 /// A parallelogram filling its parent, leaning right by `lean` at the top.
 /// The launcher's signature shape: the logo mark and the launch button.

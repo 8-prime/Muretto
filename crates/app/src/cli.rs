@@ -3,7 +3,7 @@
 
 use std::{
     fmt::Write as _,
-    io::Write as _,
+    io::{IsTerminal as _, Write as _},
     process::ExitCode,
     time::{Duration, SystemTime},
 };
@@ -15,9 +15,10 @@ use clap::{
 };
 use muretto_core::{
     Car, Install, Library, SessionConfig, Skin, Track, TrackLayout, Weather, input, launch,
-    packages::vk_renderer,
+    packages::{Progress, vk_renderer},
     session::{AssistPreset, Assists, SessionMode, TIME_FLOWS, format_time, hours},
     settings::{self, Config},
+    track_light::{Light, Lights, Place, Program},
 };
 
 /// A launcher and content manager for Assetto Corsa.
@@ -51,6 +52,25 @@ pub enum Command {
     },
     /// List the installed weather
     Weather,
+    /// Prepare the light of tracks for the Vulkan renderer
+    Light(PrepareLight),
+}
+
+/// Prepare the light of tracks for the Vulkan renderer
+///
+/// It computes once per layout how light gets around, in seconds for a short
+/// track and minutes for a long one. Done here, the first drive need not wait
+/// for it. Lists how it stands with every layout when no track is given.
+#[derive(Debug, Args)]
+pub struct PrepareLight {
+    /// The track, see `muretto tracks`
+    track: Option<String>,
+    /// Only this layout of it [default: all of them]
+    #[arg(short, long, requires = "track")]
+    layout: Option<String>,
+    /// Whatever is not ready, of all tracks
+    #[arg(short, long, conflicts_with = "track")]
+    all: bool,
 }
 
 /// Start the game in a single-player session
@@ -156,6 +176,7 @@ fn execute(command: Command) -> Result<(), String> {
     let library = Library::scan(&install);
     match command {
         Command::Drive(options) => return drive(&install, &library, &options),
+        Command::Light(options) => return light(&install, &library, &options),
         Command::Cars { search } => print(&list_cars(&library, &search.join(" "))),
         Command::Tracks { search } => print(&list_tracks(&library, &search.join(" "))),
         Command::Skins { car } => print(&list_skins(find_car(&library, &car)?)),
@@ -192,6 +213,86 @@ fn drive(install: &Install, library: &Library, options: &Drive) -> Result<(), St
         }
     };
     launch::outcome(install, started, status).map_err(|e| e.to_string())
+}
+
+fn light(install: &Install, library: &Library, options: &PrepareLight) -> Result<(), String> {
+    let renderer = vk_renderer::installed(install)
+        .filter(|renderer| renderer.bakes)
+        .ok_or("no Vulkan renderer is installed that can prepare light")?;
+    let lights = Lights::default_path().ok_or("there is no folder to keep light in")?;
+    let lights = Lights::new(lights);
+    let chosen = match &options.track {
+        Some(track) => vec![find_track(library, track)?],
+        None => library.tracks.iter().filter(|track| track.owned).collect(),
+    };
+    let only = match &options.layout {
+        Some(layout) => Some(pick("layout", &chosen[0].layouts, layout)?),
+        None => None,
+    };
+    let layouts = chosen.iter().flat_map(|track| {
+        let layouts = track.layouts.iter();
+        layouts.map(|layout| (*track, layout))
+    });
+    let layouts = layouts
+        .filter(|(_, layout)| only.is_none_or(|only| std::ptr::eq(only, *layout)))
+        .map(|(track, layout)| (layout, Place::new(track, layout.id.as_deref())));
+
+    if options.track.is_none() && !options.all {
+        let states: Vec<(Place, String)> = layouts
+            .map(|(_, place)| {
+                let state = match lights.light(&place, &renderer.version) {
+                    Light::Ready(0) => "none needed".to_owned(),
+                    Light::Ready(bytes) => format!("ready, {} MB", bytes.div_ceil(1_000_000)),
+                    Light::Unchecked(_) => "not checked".to_owned(),
+                    Light::Missing => "missing".to_owned(),
+                };
+                (place, state)
+            })
+            .collect();
+        print(&table(states.iter().map(|(place, state)| {
+            [&*place.track, place.layout.as_deref().unwrap_or("-"), state].into()
+        })));
+        return Ok(());
+    }
+
+    let mut failed = 0;
+    for (layout, place) in layouts {
+        let name = layout.full_name.trim();
+        if matches!(lights.light(&place, &renderer.version), Light::Ready(_)) {
+            print(&format!("{name}: ready\n"));
+            continue;
+        }
+        let progress = Progress::default();
+        let result = std::thread::scope(|scope| {
+            let work = scope.spawn(|| lights.prepare(install, &Program, &place, &progress));
+            while !work.is_finished() {
+                if std::io::stdout().is_terminal() {
+                    let done = 100. * progress.fraction().unwrap_or(0.);
+                    print(&format!("\r{name}: {done:.0} % "));
+                    let _ = std::io::stdout().flush();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            work.join().expect("preparing light does not panic")
+        });
+        let start = match std::io::stdout().is_terminal() {
+            true => "\r",
+            false => "",
+        };
+        match result {
+            Ok(()) => print(&format!("{start}{name}: ready\n")),
+            Err(error) => {
+                failed += 1;
+                print(&format!("{start}{name}: failed\n"));
+                let _ = writeln!(std::io::stderr(), "error: {error}");
+            }
+        }
+    }
+    match failed {
+        0 => Ok(()),
+        1 => Err("the light of 1 layout is missing".to_owned()),
+        n => Err(format!("the light of {n} layouts is missing")),
+    }
 }
 
 /// The session the window would open with, changed by `options`.

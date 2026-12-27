@@ -4,6 +4,7 @@
 //! in `extras`.
 
 mod extras;
+mod light;
 
 use std::{
     path::{Path, PathBuf},
@@ -29,6 +30,7 @@ use muretto_core::{
 
 use crate::{
     game::Game,
+    lighting::Lighting,
     theme::{GAP, PAGE, RADIUS, color, font, hsla},
     ui::{ChoiceField, badge, button, display, label, mono, muted, stat_strip},
 };
@@ -153,6 +155,9 @@ enum Busy {
 
 pub struct ContentScreen {
     game: Entity<Game>,
+    lighting: Entity<Lighting>,
+    /// Asked whether to prepare the light of all tracks.
+    preparing_all: bool,
     tab: Tab,
     search: Entity<InputState>,
     sort: ChoiceField<Sort>,
@@ -178,7 +183,12 @@ pub struct ContentScreen {
 impl EventEmitter<ContentScreenEvent> for ContentScreen {}
 
 impl ContentScreen {
-    pub fn new(game: Entity<Game>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        game: Entity<Game>,
+        lighting: Entity<Lighting>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Name, brand, class, year, mod…"));
         let disabled = Disabled::scan(&game.read(cx).install);
@@ -194,6 +204,7 @@ impl ContentScreen {
                 this.refresh(cx);
                 cx.notify();
             }),
+            cx.observe(&lighting, |_, _, cx| cx.notify()),
         ];
         let mut screen = Self {
             sort: ChoiceField::new(
@@ -209,6 +220,8 @@ impl ContentScreen {
                 },
             ),
             game,
+            lighting,
+            preparing_all: false,
             tab: Tab::Cars,
             search,
             sort_by: Sort::Name,
@@ -577,6 +590,11 @@ impl ContentScreen {
                     },
                 ))
             })
+            .children(
+                (self.tab == Tab::Tracks)
+                    .then(|| self.light_of_all(cx))
+                    .flatten(),
+            )
     }
 
     /// The name, what the item is, and what can be done to it.
@@ -912,9 +930,15 @@ impl ContentScreen {
                 .into_any_element(),
         ];
 
+        // Only what can be driven gets light.
+        let usable = track.owned && !off;
+        let light = usable
+            .then(|| self.light_of(track, layout.id.as_deref(), cx))
+            .flatten();
         let layouts = track.layouts.iter().enumerate().map(|(index, each)| {
             let id = each.id.clone();
             let shown = std::ptr::eq(each, layout);
+            let light = usable && self.has_light(track, each.id.as_deref(), cx);
             div()
                 .id(("content-layout", index))
                 .flex()
@@ -935,7 +959,8 @@ impl ContentScreen {
                     this.layout = Some(id.clone());
                     cx.notify();
                 }))
-                .child(div().truncate().child(each.name.clone()))
+                .child(div().flex_1().truncate().child(each.name.clone()))
+                .when(light, |tile| tile.child(badge("Light")))
                 .child(
                     mono(
                         each.length_m
@@ -1006,6 +1031,7 @@ impl ContentScreen {
                     .child(label(&format!("Layouts · {}", track.layouts.len())))
                     .children(layouts),
             )
+            .children(light)
             .when(!layout.tags.is_empty(), |column| {
                 column.child(tags(&layout.tags))
             });

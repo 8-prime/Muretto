@@ -19,6 +19,7 @@ pub mod prefs;
 pub mod session;
 pub mod settings;
 pub mod steam;
+pub mod track_light;
 
 pub use content::{Car, Library, Origin, Skin, Track, TrackLayout, Weather};
 pub use install::Install;

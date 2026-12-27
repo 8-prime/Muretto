@@ -5,6 +5,7 @@ pub mod cli;
 pub mod game;
 pub mod icon;
 pub mod job;
+pub mod lighting;
 pub mod screens;
 pub mod shell;
 pub mod theme;

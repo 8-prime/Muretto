@@ -18,11 +18,13 @@ use muretto_core::{
     packages::{csp, vk_renderer},
     prefs::Prefs,
     session::format_time,
+    track_light::{Baker, Lights, Program},
 };
 
 use crate::{
     APP_NAME,
     game::{Game, Launch},
+    lighting::Lighting,
     screens::{
         content::{ContentScreen, ContentScreenEvent, Tab as ContentTab},
         drive::{DriveEvent, DriveScreen},
@@ -36,7 +38,7 @@ use crate::{
         wheel::{WheelDialog, WheelEvent},
     },
     theme::{PAGE, RADIUS, alpha, color, font},
-    ui::{button, display, label, launch_button, muted, slant, tracked},
+    ui::{button, display, label, launch_button, meter, muted, slant, tracked},
 };
 
 const DRIVE: usize = 0;
@@ -93,6 +95,7 @@ enum Stage {
         online: Entity<OnlineScreen>,
         host: Entity<HostScreen>,
         settings: Entity<SettingsScreen>,
+        lighting: Entity<Lighting>,
     },
 }
 
@@ -115,6 +118,10 @@ pub struct Sources {
     pub hosts: Option<PathBuf>,
     /// The wheels and pedals plugged in.
     pub input: Arc<dyn input::Source>,
+    /// What computes the light of tracks, and the folder it is kept in;
+    /// with no folder it is not offered.
+    pub baker: Arc<dyn Baker>,
+    pub lights: Option<PathBuf>,
 }
 
 impl Sources {
@@ -129,6 +136,8 @@ impl Sources {
             prefs: Prefs::default_path(),
             hosts: Hosts::default_path(),
             input: Arc::new(input::DirectInput),
+            baker: Arc::new(Program),
+            lights: Lights::default_path(),
         }
     }
 }
@@ -382,7 +391,11 @@ impl Shell {
         };
         let game = cx.new(|_| game);
         let drive = cx.new(|cx| DriveScreen::new(game.clone(), window, cx));
-        let content = cx.new(|cx| ContentScreen::new(game.clone(), window, cx));
+        let lighting = cx.new(|cx| {
+            let lights = sources.lights.map(Lights::new);
+            Lighting::new(game.clone(), lights, sources.baker, cx)
+        });
+        let content = cx.new(|cx| ContentScreen::new(game.clone(), lighting.clone(), window, cx));
         let prefs = Prefs::load(sources.prefs);
         self.hosting = prefs.hosting();
         let settings = cx.new(|cx| {
@@ -403,7 +416,14 @@ impl Shell {
         self._subscriptions = vec![
             cx.observe(&game, |_, _, cx| cx.notify()),
             // The bottom bar shows the chosen server.
-            cx.observe(&online, |_, _, cx| cx.notify()),
+            cx.observe(&online, |this, online, cx| {
+                if let Stage::Ready { lighting, .. } = &this.stage {
+                    let in_game = online.read(cx).is_in_game();
+                    lighting.update(cx, |lighting, cx| lighting.set_on_server(in_game, cx));
+                }
+                cx.notify();
+            }),
+            cx.observe(&lighting, |_, _, cx| cx.notify()),
             cx.subscribe_in(&drive, window, |this, _, event: &DriveEvent, window, cx| {
                 let choosing = match event {
                     DriveEvent::ChooseCar => Choosing::Car,
@@ -462,6 +482,7 @@ impl Shell {
             online,
             host,
             settings,
+            lighting,
         };
     }
 
@@ -861,7 +882,13 @@ impl Shell {
             .border_color(rgb(color::BORDER))
             .child(display("Next session", 17.).text_color(rgb(color::ACCENT_TEXT)));
 
-        let Stage::Ready { game, online, .. } = &self.stage else {
+        let Stage::Ready {
+            game,
+            online,
+            lighting,
+            ..
+        } = &self.stage
+        else {
             return bar
                 .child(div().flex_1())
                 .child(launch_button("drive", "Drive").enabled(false));
@@ -920,6 +947,7 @@ impl Shell {
                         }),
                 );
         }
+        let on_drive = self.section == DRIVE && self.tabs[DRIVE] == 0;
         let state = game.read(cx);
         let session = state.session();
         let weather = state
@@ -927,7 +955,8 @@ impl Shell {
             .weather(&session.weather_id)
             .map_or("", |w| w.name.as_str());
         let launch = state.launch.clone();
-        let game = game.clone();
+        let (lighting, light) = (lighting.clone(), lighting.read(cx));
+        let preparing = light.is_driving().then(|| light.working());
 
         bar.child(item("Mode", session.summary(&state.library)))
             .child(item("Car", state.car().name.clone()))
@@ -948,8 +977,12 @@ impl Shell {
                 ),
             ))
             .child(div().flex_1())
+            .when_some(preparing.clone(), |bar, work| {
+                bar.child(light_meter(work.and_then(|work| work.fraction)))
+            })
             .when_some(
                 match launch {
+                    _ if preparing.is_some() => None,
                     Launch::Idle => None,
                     Launch::Started => Some(("Starting the game…".into(), color::TEXT_MUTED)),
                     Launch::Failed(reason) => Some((reason, color::ACCENT_TEXT)),
@@ -964,7 +997,7 @@ impl Shell {
                     )
                 },
             )
-            .when(self.section != DRIVE || self.tabs[DRIVE] != 0, |bar| {
+            .when(preparing.is_none() && !on_drive, |bar| {
                 bar.child(button("edit-session", "Edit session").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.section = DRIVE;
@@ -973,9 +1006,23 @@ impl Shell {
                     },
                 )))
             })
-            .child(launch_button("drive", "Drive").on_click(move |_, _, cx| {
-                game.update(cx, |game, cx| game.drive(cx));
-            }))
+            .map(|bar| {
+                let (stopped, skipped) = (lighting.clone(), lighting.clone());
+                match preparing {
+                    Some(_) => bar
+                        .child(button("drive-stop", "Cancel").on_click(move |_, _, cx| {
+                            stopped.update(cx, |lighting, cx| lighting.stop(cx));
+                        }))
+                        .child(
+                            launch_button("drive-skip", "Skip").on_click(move |_, _, cx| {
+                                skipped.update(cx, |lighting, cx| lighting.skip(cx));
+                            }),
+                        ),
+                    None => bar.child(launch_button("drive", "Drive").on_click(move |_, _, cx| {
+                        lighting.update(cx, |lighting, cx| lighting.drive(cx));
+                    })),
+                }
+            })
     }
 }
 
@@ -1071,6 +1118,28 @@ impl Shell {
                 )
             })
     }
+}
+
+/// What a drive waits for while the light of its track is prepared.
+fn light_meter(fraction: Option<f32>) -> impl IntoElement {
+    let detail = match fraction {
+        Some(fraction) => format!("{:.0} %", 100. * fraction),
+        None => "reading the track".to_owned(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(250.))
+        .gap(px(7.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(rgb(color::TEXT_MUTED))
+                .whitespace_nowrap()
+                .child(format!("Preparing the track's light · {detail}")),
+        )
+        .child(meter(fraction.unwrap_or(0.)))
 }
 
 /// Draws the window controls whatever the platform does, for pictures of

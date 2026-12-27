@@ -82,6 +82,7 @@ muretto cars gt3        # what is installed, with the ids --car takes
 muretto tracks
 muretto skins "458 gt2"
 muretto weather
+muretto light nordschleife  # light for the Vulkan renderer
 muretto --help          # every command; `muretto drive --help` every option
 ```
 
@@ -138,6 +139,18 @@ The game lights the hours from 8:00 to 18:00. A build that has a night says
 `"night": true`, and sessions may then start at any time. Such a build reads
 the time from `__CM_UNCLAMPED_SUN_ANGLE` in `race.ini`, where joining a server
 writes the time that the server reports.
+
+The renderer computes once per track layout how light gets around, which takes
+from seconds to minutes. Left to itself it does so at the first start on a
+track, while the game shows its own picture. A build that says `"bake": true`
+brings a program that does it ahead of time, and Muretto runs that in the
+game's prefix: before a drive on a track that has no light yet (*Skip* starts
+the game right away), and under Content › Tracks for a layout or for all
+tracks. In a terminal it is `muretto light spa` or `muretto light --all`. The
+files are in `~/.cache/ac-vk` (Windows: `%LOCALAPPDATA%\ac-vk`), about 30 MB
+for each kilometre of track. Only the renderer can tell whether a file still
+fits, so Muretto notes beside it for which version of the renderer and of the
+track it last said so. While the game runs, the work rests.
 
 ## What Muretto writes into the game folder
 

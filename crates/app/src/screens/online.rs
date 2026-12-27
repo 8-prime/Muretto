@@ -179,6 +179,11 @@ const DRIVERS_W: f32 = 64.;
 const PING_W: f32 = 56.;
 
 impl OnlineScreen {
+    /// Whether the game runs for a server.
+    pub fn is_in_game(&self) -> bool {
+        self.launch == Launch::Started
+    }
+
     pub fn new(
         game: Entity<Game>,
         source: Arc<dyn online::Source>,
