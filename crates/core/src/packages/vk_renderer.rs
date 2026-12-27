@@ -12,7 +12,11 @@
 //! exception: they learn where the cars and the camera are from a Lua app
 //! that runs in the patch. `package.json` says which kind a build is.
 
-use std::{ffi::OsString, fs::File, path::Path};
+use std::{
+    ffi::OsString,
+    fs::File,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -20,7 +24,9 @@ use sha2::{Digest as _, Sha256};
 use super::{
     Progress, Receipt, Replaced, Staged, csp, download, downloads_dir, fetch_text, uninstall,
 };
-use crate::{Error, Install, Result, ini::Ini, install::Runtime, io_err, lenient};
+use crate::{
+    Error, Install, Result, ini::Ini, install::Runtime, io_err, lenient, track_light::Lights,
+};
 
 pub const ID: &str = "ac-vk-renderer";
 const REPOSITORY: &str = "8-prime/ac-vk-renderer";
@@ -30,6 +36,8 @@ const ASSET: &str = "acvk-assettocorsa.zip";
 const FOLDER: &str = "acvk";
 const HOOK: &str = "acvk/acvk_hook.dll";
 const PACKAGE: &str = "acvk/package.json";
+/// Computes the light of a track ahead of the first drive on it.
+const BAKER: &str = "acvk/acvk-bake.exe";
 const LUA_APP: &str = "apps/lua/AcvkState/";
 /// What `acs.exe` loads the hook as.
 pub(crate) const LOADER: &str = "dinput8.dll";
@@ -52,6 +60,8 @@ pub struct Installed {
     pub online: bool,
     /// It has a night, which the game does not.
     pub night: bool,
+    /// It can prepare the light of tracks; see [`crate::track_light`].
+    pub bakes: bool,
 }
 
 /// What draws a session.
@@ -145,7 +155,19 @@ pub fn installed(install: &Install) -> Option<Installed> {
         needs_patch: needs_patch(&package),
         online: sees_servers(&package),
         night: package["night"] == true,
+        bakes: package["bake"] == true && baker(install).is_file(),
     })
+}
+
+/// Where the program is that prepares light, if the build has one.
+pub(crate) fn baker(install: &Install) -> PathBuf {
+    install.root.join(BAKER)
+}
+
+/// The renderer's own textures, as the game sees the path. Light depends on
+/// them, so everything that computes it must use the same.
+pub(crate) fn assets(install: &Install) -> OsString {
+    windows_path(install, &install.root.join(FOLDER).join("assets"))
 }
 
 /// What `package.json` says about a build.
@@ -339,27 +361,23 @@ pub(crate) fn environment(install: &Install) -> Vec<(&'static str, OsString)> {
         ("ACVK_LAYOUT", race("CONFIG_TRACK").into()),
         ("ACVK_CAR", path(&install.cars_dir().join(race("MODEL")))),
         ("ACVK_SKIN", race("SKIN").into()),
-        (
-            "ACVK_ASSETS",
-            path(&install.root.join(FOLDER).join("assets")),
-        ),
+        ("ACVK_ASSETS", assets(install)),
         (
             "ACVK_HOOK_LOG",
             path(&install.logs_dir().join("acvk-hook.log")),
         ),
     ];
     // Light baked per track, which takes a while: kept outside the prefix.
-    if let Some(cache) = dirs::cache_dir() {
-        let cache = cache.join("ac-vk");
-        if std::fs::create_dir_all(&cache).is_ok() {
-            variables.push(("ACVK_CACHE", path(&cache)));
-        }
+    if let Some(cache) = Lights::default_path()
+        && std::fs::create_dir_all(&cache).is_ok()
+    {
+        variables.push(("ACVK_CACHE", path(&cache)));
     }
     variables
 }
 
 /// `path` as the game sees it. Proton shows the whole file system as `Z:`.
-fn windows_path(install: &Install, path: &Path) -> OsString {
+pub(crate) fn windows_path(install: &Install, path: &Path) -> OsString {
     match install.runtime {
         Runtime::Native => path.into(),
         Runtime::Proton { .. } => format!("Z:{}", path.to_string_lossy().replace('/', "\\")).into(),
@@ -448,6 +466,7 @@ mod tests {
             needs_patch: true,
             online: false,
             night: false,
+            bakes: false,
         };
 
         assert_eq!(put("v1"), state("v1", true));

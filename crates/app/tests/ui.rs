@@ -35,6 +35,7 @@ use muretto_core::{
     },
     session::SessionMode,
     steam::SteamUser,
+    track_light::{Baker, Place},
 };
 
 /// A game folder with three cars, two tracks and one weather.
@@ -277,6 +278,59 @@ impl online::Source for Paddock {
     }
 }
 
+/// Stands in for the program that prepares light: writes a file, and a line
+/// in the log of what it was asked for. The ring's light always fails.
+struct Oven;
+
+impl Baker for Oven {
+    fn bake(
+        &self,
+        _: &Install,
+        place: &Place,
+        cache: &Path,
+        progress: &Progress,
+    ) -> muretto_core::Result<bool> {
+        if progress.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let name = match &place.layout {
+            Some(layout) => format!("{}-{layout}", place.track),
+            None => place.track.clone(),
+        };
+        let log = cache.join("log");
+        let before = std::fs::read_to_string(&log).unwrap_or_default();
+        std::fs::write(log, format!("{before}{name} ")).unwrap();
+        if name == "ring" {
+            return Err(Error::Launch("The ring stays dark".to_owned()));
+        }
+        std::fs::write(cache.join(format!("track-{name}.light")), "light").unwrap();
+        Ok(true)
+    }
+}
+
+/// What the oven was asked for so far.
+fn baked(root: &Path) -> String {
+    std::fs::read_to_string(lights(root).join("log")).unwrap_or_default()
+}
+
+/// Puts a Vulkan renderer into the game folder that can prepare light, and
+/// has the game draw with it.
+fn with_baking_renderer(root: &Path) {
+    let package = r#"{"interface": 1, "version": "v0.4", "needs_csp": false, "bake": true}"#;
+    let receipt = r#"{"version": "v0.4", "files": []}"#;
+    for (path, contents) in [
+        ("acvk/acvk_hook.dll", "MZ acvk-hook"),
+        ("acvk/acvk-bake.exe", "MZ"),
+        ("acvk/package.json", package),
+        ("dinput8.dll", "MZ acvk-hook"),
+        (".muretto/packages/ac-vk-renderer.json", receipt),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
 /// Stands in for the wheels and pedals plugged in: whatever a test sends.
 #[derive(Default, Clone)]
 struct Bench(Arc<Mutex<Option<mpsc::Sender<input::Event>>>>);
@@ -388,6 +442,8 @@ fn open_sized(
                     prefs: Some(root.parent().unwrap().join("settings.json")),
                     hosts: Some(saved_hosts(root)),
                     input: Arc::new(bench),
+                    baker: Arc::new(Oven),
+                    lights: Some(lights(root)),
                 };
                 cx.new(|cx| Shell::with_content(install, library, sources, window, cx))
             },
@@ -400,6 +456,11 @@ fn open_sized(
             .clone();
         (window, game, shell)
     })
+}
+
+/// Where the light of tracks is kept.
+fn lights(root: &Path) -> PathBuf {
+    root.parent().unwrap().join("light")
 }
 
 fn saved_servers(root: &Path) -> PathBuf {
@@ -642,6 +703,7 @@ fn the_latest_vulkan_renderer_is_installed_and_switched_from_settings(cx: &mut T
             needs_patch: true,
             online: false,
             night: false,
+            bakes: false,
         })
     };
     assert_eq!(renderer(cx), None);
@@ -709,6 +771,88 @@ fn a_renderer_with_a_night_lights_the_whole_day(cx: &mut TestAppContext) {
     act(cx, window, |window, cx| window.click(RENDERER_PAGE, cx));
     act(cx, window, |window, cx| window.click("renderer-game", cx));
     assert_eq!(time(cx), 18 * 3600);
+}
+
+#[gpui_kit::test]
+fn a_drive_waits_for_the_light_of_its_track(cx: &mut TestAppContext) {
+    let root = game_folder("light-drive");
+    with_baking_renderer(&root);
+    let (window, game, _) = open(cx, &root);
+    let launched =
+        |cx: &mut TestAppContext| cx.update(|cx| matches!(game.read(cx).launch, Launch::Failed(_)));
+
+    // Cancelled, neither happens.
+    act(cx, window, |window, cx| {
+        window.click("drive", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("drive").is_none());
+        window.click("drive-stop", cx);
+    });
+    assert_eq!((launched(cx), baked(&root).as_str()), (false, ""));
+
+    // Skipped, the game starts without.
+    act(cx, window, |window, cx| {
+        window.click("drive", cx);
+        window.render_frame(cx);
+        window.click("drive-skip", cx);
+    });
+    assert_eq!((launched(cx), baked(&root).as_str()), (true, ""));
+    cx.update(|cx| game.update(cx, |game, _| game.launch = Launch::Idle));
+
+    act(cx, window, |window, cx| window.click("drive", cx));
+    assert_eq!((launched(cx), baked(&root).as_str()), (true, "park-long "));
+    cx.update(|cx| game.update(cx, |game, _| game.launch = Launch::Idle));
+
+    // The next time it is there.
+    act(cx, window, |window, cx| window.click("drive", cx));
+    assert_eq!((launched(cx), baked(&root).as_str()), (true, "park-long "));
+}
+
+#[gpui_kit::test]
+fn the_game_starts_also_if_the_light_cannot_be_prepared(cx: &mut TestAppContext) {
+    let root = game_folder("light-fails");
+    with_baking_renderer(&root);
+    let (window, game, _) = open(cx, &root);
+    cx.update(|cx| game.update(cx, |game, cx| game.set_track("ring", cx)));
+    act(cx, window, |window, cx| window.click("drive", cx));
+    assert_eq!(baked(&root), "ring ");
+    cx.update(|cx| assert!(matches!(game.read(cx).launch, Launch::Failed(_))));
+}
+
+#[gpui_kit::test]
+fn light_is_prepared_and_removed_from_content(cx: &mut TestAppContext) {
+    let root = game_folder("light-content");
+    with_baking_renderer(&root);
+    let (window, _, _) = open(cx, &root);
+    let has = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    };
+    act(cx, window, |window, cx| window.click(CONTENT, cx));
+    act(cx, window, |window, cx| window.click(("tab", 1usize), cx));
+
+    // One layout, then whatever is left.
+    act(cx, window, |window, cx| {
+        window.click(("content-layout", 1usize), cx)
+    });
+    act(cx, window, |window, cx| window.click("light-prepare", cx));
+    assert_eq!(baked(&root), "park-short ");
+    assert!(has(cx, "light-remove") && !has(cx, "light-prepare"));
+
+    act(cx, window, |window, cx| window.click("light-all", cx));
+    assert_eq!(baked(&root), "park-short ", "asks first");
+    act(cx, window, |window, cx| window.click("light-all-yes", cx));
+    assert_eq!(baked(&root), "park-short park-long ring ");
+    // The ring's is still missing, so it can be tried again.
+    assert!(has(cx, "light-all"));
+
+    act(cx, window, |window, cx| window.click("light-remove", cx));
+    assert!(has(cx, "light-prepare"));
+    assert!(!lights(&root).join("track-park-short.light").exists());
+    assert!(lights(&root).join("track-park-long.light").exists());
 }
 
 const WEATHER_PAGE: (&str, usize) = ("Custom Shaders Patch", 3);

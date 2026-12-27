@@ -247,9 +247,58 @@ fn help_names_every_command_and_mode() {
     let game = Fixture::new("help");
     let help = game.run(&["--help"]);
     assert_eq!(help.code, Some(0));
-    for command in ["drive", "cars", "tracks", "skins", "weather"] {
+    for command in ["drive", "cars", "tracks", "skins", "weather", "light"] {
         assert!(help.out.contains(&format!("\n  {command} ")), "{command}");
     }
     let help = game.run(&["drive", "--help"]).out;
     assert!(help.contains("time-attack") && help.contains("--car"));
+}
+
+#[test]
+fn light_is_prepared_for_a_layout_or_for_all() {
+    let game = Fixture::new("light");
+    let refused = game.run(&["light"]);
+    assert_eq!(refused.code, Some(1));
+    assert!(refused.err.contains("can prepare light"), "{}", refused.err);
+
+    game.write("acvk/acvk_hook.dll", "MZ acvk-hook");
+    game.write("acvk/acvk-bake.exe", "MZ");
+    let package = r#"{"interface": 1, "version": "v1", "needs_csp": false, "bake": true}"#;
+    game.write("acvk/package.json", package);
+    let receipt = r#"{"version": "v1", "files": []}"#;
+    game.write(".muretto/packages/ac-vk-renderer.json", receipt);
+    // Proton gets the program, then its arguments: a flag, the track's
+    // folder and the layout. The ring's light fails.
+    std::fs::write(
+        game.dir.join("proton-build/proton"),
+        r#"#!/bin/sh
+[ "$1" = runinprefix ] || exit 1
+name=$(echo "$4" | tr '\\\\' '\n' | tail -n 1)
+[ "$name" = ring ] && { echo "error no room"; exit 1; }
+echo "progress 0.500"
+printf 12345 > "$HOME/.cache/ac-vk/track-$name-$5.light"
+echo ready
+"#,
+    )
+    .unwrap();
+
+    let list =
+        |state: &str| format!("park  long   {state}\npark  short  missing\nring  -      missing\n");
+    assert_eq!(game.run(&["light"]).out, list("missing"));
+    let one = game.run(&["light", "park", "--layout", "long"]);
+    assert_eq!(
+        (one.code, &*one.out),
+        (Some(0), "Park - Long: ready\n"),
+        "{}",
+        one.err
+    );
+    assert_eq!(game.run(&["light"]).out, list("ready, 1 MB"));
+
+    let all = game.run(&["light", "--all"]);
+    assert_eq!(all.code, Some(1));
+    assert_eq!(
+        all.out,
+        "Park - Long: ready\nPark - Short: ready\nRing: failed\n"
+    );
+    assert!(all.err.contains("no room"), "{}", all.err);
 }

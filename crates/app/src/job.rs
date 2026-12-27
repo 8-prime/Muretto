@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use gpui_kit::{Context, Div, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
+use gpui_kit::{Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
 use muretto_core::{
     Install, Result,
     packages::{Progress, Stage},
@@ -11,7 +11,7 @@ use muretto_core::{
 
 use crate::{
     theme::color,
-    ui::{button, mono},
+    ui::{button, meter, mono},
 };
 
 pub struct Job {
@@ -89,6 +89,11 @@ impl Job {
                 megabytes(total)
             ),
             (Stage::Uploading, None) => "Uploading".to_owned(),
+            (Stage::Baking, Some(_)) => format!(
+                "Computing light · {:.0} %",
+                100. * progress.fraction().unwrap_or(0.)
+            ),
+            (Stage::Baking, None) => "Reading the track".to_owned(),
         };
         let cancellable = progress.stage() != Stage::Installing;
         let cancel = progress.clone();
@@ -115,20 +120,7 @@ impl Job {
                             )
                             .child(mono(detail, 12.5).text_color(rgb(color::TEXT_MUTED))),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgb(color::BORDER))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(progress.fraction().unwrap_or(0.)))
-                                    .rounded_full()
-                                    .bg(rgb(color::ACCENT)),
-                            ),
-                    ),
+                    .child(meter(progress.fraction().unwrap_or(0.))),
             )
             .when(cancellable, |strip| {
                 strip.child(button("job-cancel", "Cancel").on_click(move |_, _, _| cancel.cancel()))

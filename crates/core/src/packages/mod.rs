@@ -40,6 +40,8 @@ pub enum Stage {
     Installing,
     /// Sending files to a server host.
     Uploading,
+    /// Computing the light of a track, in thousandths instead of bytes.
+    Baking,
 }
 
 /// A running installation, shared between the thread doing the work and the
@@ -63,6 +65,7 @@ impl Progress {
             2 => Stage::Unpacking,
             3 => Stage::Installing,
             4 => Stage::Uploading,
+            5 => Stage::Baking,
             _ => Stage::Starting,
         }
     }
@@ -86,6 +89,15 @@ impl Progress {
     /// are being moved into the game folder it runs to completion.
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    /// For work that knows how far it is, rather than how much it just did.
+    pub(crate) fn reach(&self, done: u64) {
+        self.done.store(done, Relaxed);
     }
 
     pub(crate) fn begin(&self, stage: Stage, total: Option<u64>) {
