@@ -11,7 +11,7 @@ use crate::{
     Error, Install, Library, Result, SessionConfig, awake, input,
     install::{Runtime, STEAM_APP_ID},
     io_err,
-    packages::csp,
+    packages::{csp, vk_renderer},
     settings::binding,
 };
 
@@ -96,6 +96,12 @@ pub fn command(install: &Install) -> Result<Command> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    for (name, value) in vk_renderer::environment(install) {
+        // What the player set for trying things out counts.
+        if std::env::var_os(name).is_none() {
+            command.env(name, value);
+        }
+    }
     Ok(command)
 }
 
@@ -179,6 +185,9 @@ fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> 
     let shim = std::fs::read(install.root.join(csp::SHIM_FILE)).ok();
     if shim.is_some_and(|bytes| csp::is_shim(&bytes)) {
         ours.push("dbghelp=n,b");
+    }
+    if vk_renderer::chosen(install) {
+        ours.push("dinput8=n,b");
     }
     if ours.is_empty() {
         return None;
@@ -355,6 +364,17 @@ mod tests {
             dll_overrides(&install, None).as_deref(),
             Some("dwrite=n,b;d3dcompiler_47=n,b;dbghelp=n,b")
         );
+
+        // The Vulkan renderer loads as the game's dinput8.dll; another mod's
+        // is not Muretto's to switch on.
+        std::fs::write(root.join("dinput8.dll"), "MZ other").unwrap();
+        let overrides = dll_overrides(&install, None).unwrap();
+        assert!(!overrides.contains("dinput8"));
+        std::fs::write(root.join("dinput8.dll"), "MZ acvk-hook").unwrap();
+        let overrides = dll_overrides(&install, None).unwrap();
+        assert!(overrides.ends_with(";dinput8=n,b"));
+        let command = super::command(&install).unwrap();
+        assert!(command.get_envs().any(|(k, _)| k == "ACVK_TRACK"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

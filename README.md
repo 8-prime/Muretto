@@ -105,9 +105,28 @@ While the game runs, Muretto asks the desktop not to dim or lock the
 screen. Closed in the meantime, it stays in the background without a window
 until the game ends, because the request ends with it.
 
+## Vulkan renderer
+
+Settings › Vulkan renderer installs
+[ac-vk-renderer](https://github.com/8-prime/ac-vk-renderer), which draws the
+3D scene in place of the game, and switches between it and the game's own
+picture. It needs Custom Shaders Patch: a Lua app in the patch tells it where
+the cars and the camera are. Without that, or when it cannot draw a session,
+the game keeps its own picture, and `acvk-hook.log` in `Documents/Assetto
+Corsa/logs` says why.
+
+Builds come from the repository's GitHub releases, prereleases included: the
+asset `acvk-assettocorsa.zip`, laid out like the game folder. *Install from
+file…* takes the same archive from disk.
+
+Chosen, the renderer's DLL lies beside `acs.exe` as `dinput8.dll`. Before
+every start Muretto tells it the session's track, layout, car and skin
+through `ACVK_*` variables (`vk_renderer::environment`), online too. A
+variable that is already set is left alone.
+
 ## What Muretto writes into the game folder
 
-Installing a package (so far: Custom Shaders Patch and Pure, under Settings) unpacks it
+Installing a package (Custom Shaders Patch, the Vulkan renderer and Pure, under Settings) unpacks it
 into `.muretto/staging` inside the game folder, checks it, then moves the
 files into place. A receipt of every file is kept in `.muretto/packages`, so
 an update clears out what the old version left behind and a removal takes

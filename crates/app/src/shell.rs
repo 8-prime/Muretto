@@ -15,7 +15,7 @@ use muretto_core::{
     host::Hosts,
     input,
     online::{self, saved::Saved},
-    packages::csp,
+    packages::{csp, vk_renderer},
     prefs::Prefs,
     session::format_time,
 };
@@ -101,6 +101,7 @@ enum Stage {
 #[derive(Clone)]
 pub struct Sources {
     pub patches: Arc<dyn csp::Source>,
+    pub renderers: Arc<dyn vk_renderer::Source>,
     pub servers: Arc<dyn online::Source>,
     /// Favourite and recent servers; kept nowhere when `None`.
     pub saved_servers: Option<PathBuf>,
@@ -120,6 +121,7 @@ impl Sources {
     pub fn official() -> Self {
         Self {
             patches: Arc::new(csp::Official),
+            renderers: Arc::new(vk_renderer::GitHub),
             servers: Arc::new(online::Official),
             saved_servers: Saved::default_path(),
             saved_groups: Groups::default_path(),
@@ -383,8 +385,10 @@ impl Shell {
         let content = cx.new(|cx| ContentScreen::new(game.clone(), window, cx));
         let prefs = Prefs::load(sources.prefs);
         self.hosting = prefs.hosting();
-        let settings =
-            cx.new(|cx| SettingsScreen::new(game.clone(), sources.patches, prefs, window, cx));
+        let settings = cx.new(|cx| {
+            let (patches, renderers) = (sources.patches, sources.renderers);
+            SettingsScreen::new(game.clone(), patches, renderers, prefs, window, cx)
+        });
         let hosts = Hosts::load(sources.hosts);
         let host = cx.new(|cx| HostScreen::new(game.clone(), hosts, window, cx));
         let saved = Saved::load(sources.saved_servers);
@@ -534,13 +538,21 @@ impl Shell {
         let (status, healthy): (SharedString, bool) = match &self.stage {
             Stage::Loading => ("Reading content…".into(), false),
             Stage::Unavailable(_) => ("Game not found".into(), false),
-            Stage::Ready { game, .. } => match &game.read(cx).patch {
-                Some(patch) => match &patch.version {
-                    Some(version) => (format!("Game ready · CSP {version}").into(), true),
-                    None => ("Game ready · CSP installed".into(), true),
-                },
-                None => ("Game ready · CSP not installed".into(), false),
-            },
+            Stage::Ready { game, .. } => {
+                let game = game.read(cx);
+                let patch = match &game.patch {
+                    Some(patch) => patch.version.as_deref().unwrap_or("installed"),
+                    None => "not installed",
+                };
+                // Without the patch the renderer has nothing to go by.
+                let vulkan =
+                    game.patch.is_some() && game.renderer.as_ref().is_some_and(|r| r.chosen);
+                let renderer = if vulkan { " · Vulkan renderer" } else { "" };
+                (
+                    format!("Game ready · CSP {patch}{renderer}").into(),
+                    game.patch.is_some(),
+                )
+            }
         };
 
         let controls = draws_controls(window, cx);

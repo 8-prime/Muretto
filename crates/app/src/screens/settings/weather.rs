@@ -349,7 +349,7 @@ fn recipe_for(style: &str) -> Option<&'static Recipe> {
 }
 
 /// A small outlined word in a colour.
-fn tag(text: &str, tone: u32) -> Div {
+pub(super) fn tag(text: &str, tone: u32) -> Div {
     div()
         .flex()
         .items_center()
