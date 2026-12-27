@@ -544,14 +544,20 @@ impl Shell {
                     Some(patch) => patch.version.as_deref().unwrap_or("installed"),
                     None => "not installed",
                 };
-                // Without the patch the renderer has nothing to go by.
-                let vulkan =
-                    game.patch.is_some() && game.renderer.as_ref().is_some_and(|r| r.chosen);
-                let renderer = if vulkan { " · Vulkan renderer" } else { "" };
-                (
-                    format!("Game ready · CSP {patch}{renderer}").into(),
-                    game.patch.is_some(),
-                )
+                match game.renderer.as_ref().filter(|renderer| renderer.chosen) {
+                    Some(renderer) if !renderer.needs_patch => {
+                        ("Game ready · Vulkan renderer".into(), true)
+                    }
+                    // Without the patch such a build has nothing to go by.
+                    Some(_) if game.patch.is_some() => (
+                        format!("Game ready · Vulkan renderer · CSP {patch}").into(),
+                        true,
+                    ),
+                    _ => (
+                        format!("Game ready · CSP {patch}").into(),
+                        game.patch.is_some(),
+                    ),
+                }
             }
         };
 

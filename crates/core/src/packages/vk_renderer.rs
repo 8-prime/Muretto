@@ -7,8 +7,10 @@
 //! game's own picture takes that file away again. That file is therefore all
 //! there is to remember about the choice.
 //!
-//! The renderer learns where the cars and the camera are from a small Lua app
-//! that runs in Custom Shaders Patch, so it needs the patch.
+//! It takes the place of Custom Shaders Patch: while it is chosen, the game
+//! starts without the patch, which stays installed. The first builds are an
+//! exception: they learn where the cars and the camera are from a Lua app
+//! that runs in the patch. `package.json` says which kind a build is.
 
 use std::{ffi::OsString, fs::File, path::Path};
 
@@ -44,6 +46,8 @@ pub struct Installed {
     pub version: String,
     /// The game draws with it when started.
     pub chosen: bool,
+    /// It works only with Custom Shaders Patch running.
+    pub needs_patch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +126,22 @@ pub fn installed(install: &Install) -> Option<Installed> {
     install.root.join(HOOK).is_file().then(|| Installed {
         version: receipt.version,
         chosen: chosen(install),
+        needs_patch: needs_patch(install),
     })
+}
+
+/// What `package.json` says; builds from before it did all need the patch.
+fn needs_patch(install: &Install) -> bool {
+    let package: Option<Value> = std::fs::read(install.root.join(PACKAGE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    package.is_none_or(|package| package["needs_csp"] != false)
+}
+
+/// Whether the game is to start without Custom Shaders Patch, because the
+/// renderer does its work.
+pub fn replaces_patch(install: &Install) -> bool {
+    chosen(install) && !needs_patch(install)
 }
 
 /// Whether the game draws with the renderer when started.
@@ -205,7 +224,10 @@ pub fn install_from_file(
 
     let choose = match installed(install) {
         Some(before) => before.chosen,
-        None => csp::installed(install).is_some() && !is_blocked(install),
+        None => {
+            let runs = package["needs_csp"] == false || csp::installed(install).is_some();
+            runs && !is_blocked(install)
+        }
     };
     staged.install(ID, &version, Replaced::Kept, progress)?;
     if choose {
@@ -223,9 +245,9 @@ pub fn is_blocked(install: &Install) -> bool {
 /// Has the game draw with the renderer from its next start on.
 pub fn choose(install: &Install) -> Result<()> {
     let target = install.root.join(LOADER);
-    if csp::installed(install).is_none() {
+    if needs_patch(install) && csp::installed(install).is_none() {
         return Err(Error::Launch(
-            "The Vulkan renderer needs Custom Shaders Patch, which tells it where the cars and the camera are. Install the patch first."
+            "This build of the Vulkan renderer needs Custom Shaders Patch, which tells it where the cars and the camera are. Install the patch first."
                 .to_owned(),
         ));
     }
@@ -241,8 +263,9 @@ pub fn choose(install: &Install) -> Result<()> {
     std::fs::rename(&staging, &target).map_err(io_err(&target))
 }
 
-/// Goes back to the game's own picture.
+/// Goes back to the game's own picture, with the patch if there is one.
 pub fn unchoose(install: &Install) -> Result<()> {
+    csp::set_loading(install, true)?;
     if chosen(install) {
         let target = install.root.join(LOADER);
         std::fs::remove_file(&target).map_err(io_err(&target))?;
@@ -323,11 +346,15 @@ mod tests {
     fn build(path: &Path, version: &str, interface: u32, hook: &str) {
         let package =
             format!(r#"{{"interface": {interface}, "version": "{version}", "commit": "abc"}}"#);
+        build_with(path, &package, hook);
+    }
+
+    fn build_with(path: &Path, package: &str, hook: &str) {
         zip_of(
             path,
             &[
                 (HOOK, hook),
-                (PACKAGE, &package),
+                (PACKAGE, package),
                 ("acvk/assets/bark.dds", "bark"),
                 ("apps/lua/AcvkState/AcvkState.lua", "script"),
                 ("README.md", "not for the game folder"),
@@ -378,6 +405,7 @@ mod tests {
         let state = |version: &str, chosen| Installed {
             version: version.to_owned(),
             chosen,
+            needs_patch: true,
         };
 
         assert_eq!(put("v1"), state("v1", true));
@@ -408,6 +436,7 @@ mod tests {
         let first = install_from_file(&install, &archive, &Progress::new()).unwrap();
         assert!(!first.chosen);
         assert!(matches!(choose(&install), Err(Error::Launch(m)) if m.contains("needs Custom")));
+        assert!(!replaces_patch(&install));
 
         with_patch(&install);
         let loader = install.root.join(LOADER);
@@ -415,6 +444,26 @@ mod tests {
         assert!(matches!(choose(&install), Err(Error::Launch(m)) if m.contains("another mod")));
         remove(&install).unwrap();
         assert_eq!(std::fs::read(&loader).unwrap(), b"MZ another mod");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_that_does_without_the_patch_takes_its_place() {
+        let (dir, mut install) = game("vk-alone");
+        // As on Windows, where the patch's loader has to go.
+        install.runtime = Runtime::Native;
+        let archive = dir.join("build.zip");
+        let package = r#"{"interface": 1, "version": "v2", "needs_csp": false}"#;
+        build_with(&archive, package, "MZ acvk-hook");
+        let first = install_from_file(&install, &archive, &Progress::new()).unwrap();
+        assert!(first.chosen && !first.needs_patch);
+        assert!(replaces_patch(&install));
+
+        with_patch(&install);
+        csp::set_loading(&install, false).unwrap();
+        assert!(!install.root.join("dwrite.dll").exists());
+        unchoose(&install).unwrap();
+        assert!(install.root.join("dwrite.dll").exists() && !replaces_patch(&install));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

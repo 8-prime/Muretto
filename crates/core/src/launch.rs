@@ -38,6 +38,7 @@ fn prepare(install: &Install) -> Result<()> {
     std::fs::create_dir_all(&logs).map_err(io_err(&logs))?;
     if matches!(install.runtime, Runtime::Proton { .. })
         && install.root.join("dwrite.dll").is_file()
+        && !vk_renderer::replaces_patch(install)
     {
         csp::provide_fonts(install)?;
     }
@@ -172,6 +173,17 @@ fn steam_process(pid: &str) -> bool {
 /// Proton is a `dbghelp.dll` there too (see [`csp::apply_proton_fix`]): tell
 /// Wine to use the game's copies, keeping any overrides the player already set.
 fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> {
+    let with_ours = |ours: Vec<&str>| {
+        let ours = ours.join(";");
+        match existing.filter(|value| !value.is_empty()) {
+            Some(existing) => format!("{existing};{ours}"),
+            None => ours,
+        }
+    };
+    if vk_renderer::replaces_patch(install) {
+        // Either the patch or the renderer: what serves the patch stays out.
+        return Some(with_ours(vec!["dwrite=b", "dinput8=n,b"]));
+    }
     let mut ours = Vec::new();
     if install.root.join("dwrite.dll").is_file() {
         ours.push("dwrite=n,b");
@@ -189,14 +201,7 @@ fn dll_overrides(install: &Install, existing: Option<String>) -> Option<String> 
     if vk_renderer::chosen(install) {
         ours.push("dinput8=n,b");
     }
-    if ours.is_empty() {
-        return None;
-    }
-    let ours = ours.join(";");
-    Some(match existing.filter(|value| !value.is_empty()) {
-        Some(existing) => format!("{existing};{ours}"),
-        None => ours,
-    })
+    (!ours.is_empty()).then(|| with_ours(ours))
 }
 
 /// Writes the `race.ini` of an [`online::Join`](crate::online::Join) and
@@ -208,6 +213,13 @@ pub fn join(
     input: &dyn input::Source,
 ) -> Result<Child> {
     require_steam(install)?;
+    let track = race_ini.get("RACE", "TRACK").unwrap_or_default();
+    if track.starts_with("csp/") && vk_renderer::replaces_patch(install) {
+        return Err(Error::Launch(
+            "This server needs Custom Shaders Patch, which does not run with the Vulkan renderer. Choose Assetto Corsa under Settings › Vulkan renderer to join."
+                .to_owned(),
+        ));
+    }
     prepare(install)?;
     let cfg = install.cfg_dir();
     write(&cfg.join("race.ini"), &race_ini.to_string())?;
@@ -229,6 +241,7 @@ pub fn start(
 /// Starts the game with what is written, and keeps the screen on while it
 /// runs. Takes a second or so when a wheel has to be found first.
 fn run(install: &Install, input: &dyn input::Source) -> Result<Child> {
+    csp::set_loading(install, !vk_renderer::replaces_patch(install))?;
     let mut command = command(install)?;
     // Not knowing what is plugged in is no reason not to drive: the
     // bindings are then left as they were.
@@ -375,6 +388,14 @@ mod tests {
         assert!(overrides.ends_with(";dinput8=n,b"));
         let command = super::command(&install).unwrap();
         assert!(command.get_envs().any(|(k, _)| k == "ACVK_TRACK"));
+
+        // A build that does without the patch keeps the patch out.
+        std::fs::create_dir_all(root.join("acvk")).unwrap();
+        std::fs::write(root.join("acvk/package.json"), r#"{"needs_csp": false}"#).unwrap();
+        assert_eq!(
+            dll_overrides(&install, None).as_deref(),
+            Some("dwrite=b;dinput8=n,b")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

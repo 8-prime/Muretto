@@ -110,10 +110,15 @@ until the game ends, because the request ends with it.
 Settings › Vulkan renderer installs
 [ac-vk-renderer](https://github.com/8-prime/ac-vk-renderer), which draws the
 3D scene in place of the game, and switches between it and the game's own
-picture. It needs Custom Shaders Patch: a Lua app in the patch tells it where
-the cars and the camera are. Without that, or when it cannot draw a session,
-the game keeps its own picture, and `acvk-hook.log` in `Documents/Assetto
-Corsa/logs` says why.
+picture. It is an alternative to Custom Shaders Patch: while it is chosen the
+game starts without the patch, which stays installed. On Windows the patch's
+`dwrite.dll` waits in `.muretto/parked` meanwhile; under Proton the DLL
+overrides leave it out. Builds whose `acvk/package.json` does not say
+`"needs_csp": false` are older and still need the patch running, because a
+Lua app in it tells them where the cars and the camera are.
+
+When the renderer cannot draw a session, the game keeps its own picture, and
+`acvk-hook.log` in `Documents/Assetto Corsa/logs` says why.
 
 Builds come from the repository's GitHub releases, prereleases included: the
 asset `acvk-assettocorsa.zip`, laid out like the game folder. *Install from

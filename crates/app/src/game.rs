@@ -131,6 +131,13 @@ impl Game {
         self.config.replace(settings::ASSISTS, ini)
     }
 
+    /// Whether the next start loads Custom Shaders Patch: it is installed,
+    /// and the Vulkan renderer does not take its place.
+    pub fn patch_runs(&self) -> bool {
+        let replaced = |r: &vk_renderer::Installed| r.chosen && !r.needs_patch;
+        self.patch.is_some() && !self.renderer.as_ref().is_some_and(replaced)
+    }
+
     pub fn session(&self) -> &SessionConfig {
         &self.session
     }

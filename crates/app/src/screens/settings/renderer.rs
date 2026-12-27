@@ -95,7 +95,7 @@ impl RendererPage {
         let Some(renderer) = &game.renderer else {
             return ("Not installed", color::TEXT_MUTED);
         };
-        if renderer.chosen && game.patch.is_none() {
+        if renderer.chosen && renderer.needs_patch && game.patch.is_none() {
             return ("Needs the patch", color::WARN);
         }
         if self
@@ -270,12 +270,13 @@ impl RendererPage {
                     ))),
             );
         }
-        if self.game.read(cx).patch.is_none() {
+        let game = self.game.read(cx);
+        if game.patch.is_none() && game.renderer.as_ref().is_some_and(|r| r.needs_patch) {
             return Some(
                 strip(color::BORDER)
                     .child(word("NEEDS THE PATCH", color::WARN))
                     .child(div().flex_1().min_w_0().child(
-                        "The renderer learns from Custom Shaders Patch where the cars and the camera are. Without the patch the game keeps its own picture.",
+                        "This build learns from Custom Shaders Patch where the cars and the camera are. Without the patch the game keeps its own picture.",
                     ))
                     .child(
                         button("renderer-needs-patch", "Go to the patch")
@@ -290,15 +291,20 @@ impl RendererPage {
     /// The choice itself: whose picture the game shows.
     fn choice(&self, renderer: Option<&Installed>, cx: &mut Context<Self>) -> impl IntoElement {
         let vulkan = renderer.is_some_and(|renderer| renderer.chosen);
-        let usable = renderer.is_some() && self.game.read(cx).patch.is_some() && self.job.is_none();
-        let own = match self.game.read(cx).patch {
-            Some(_) => "Assetto Corsa with CSP",
-            None => "Assetto Corsa",
+        let patch = self.game.read(cx).patch.is_some();
+        let usable = self.job.is_none() && renderer.is_some_and(|r| patch || !r.needs_patch);
+        let own = if patch {
+            "Assetto Corsa with CSP"
+        } else {
+            "Assetto Corsa"
         };
         let explained = match (renderer, vulkan) {
             (None, _) => "Install the Vulkan renderer to choose it.",
+            (Some(renderer), true) if renderer.needs_patch => {
+                "The Vulkan renderer draws cars, track and sky from the next start on. This build still needs Custom Shaders Patch running to tell it where they are."
+            }
             (_, true) => {
-                "The Vulkan renderer draws cars, track and sky from the next start on. Custom Shaders Patch keeps running to tell it where they are, and the game's apps and menus stay as they are."
+                "The Vulkan renderer draws cars, track and sky from the next start on. Custom Shaders Patch stays installed but does not run, nor does what builds on it."
             }
             (_, false) => "The game draws its own picture.",
         };

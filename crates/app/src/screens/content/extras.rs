@@ -153,7 +153,7 @@ fn app_on(game: &crate::game::Game, kind: AppKind, id: &str) -> bool {
             .config
             .flag(settings::PYTHON, &id.to_uppercase(), "ACTIVE")
             .unwrap_or(false),
-        AppKind::Lua => game.patch.is_some(),
+        AppKind::Lua => game.patch_runs(),
     }
 }
 
@@ -367,7 +367,7 @@ impl ContentScreen {
         let game = self.game.read(cx);
         let on = app_on(game, app.kind, &app.id);
         let python_off = game.config.flag(GAMEPLAY, "PYTHON", "ENABLE_PYTHON") == Some(false);
-        let patch = game.patch.is_some();
+        let patch = game.patch_runs();
         let mut actions = Vec::new();
         if app.kind == AppKind::Python {
             let app_id = app.id.clone();
@@ -428,7 +428,7 @@ impl ContentScreen {
             )),
             AppKind::Lua if !patch => page.child(strip(
                 "Needs Custom Shaders Patch.",
-                "Lua apps run inside the patch, which is not installed.",
+                "Lua apps run inside the patch, which is not installed or not in use.",
             )),
             AppKind::Lua => page.child(strip(
                 "Runs with Custom Shaders Patch.",
